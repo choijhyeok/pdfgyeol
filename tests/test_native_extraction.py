@@ -508,3 +508,141 @@ def test_cached_identity_show_reuses_only_the_current_page_font(
     assert not events
     monkeypatch.setattr(ne, "_identity_cached_glyphs", None)
     assert extract_pdf(path) == document
+
+
+@pytest.fixture
+def cid_resource_pdf(tmp_path: Path) -> Path:
+    path = tmp_path / "cid-resources.pdf"
+    page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
+    form = b"/Type /XObject /Subtype /Form /BBox [0 0 120 120] "
+    local_fonts = b"/Font << /Same 7 0 R /Alias 7 0 R /Vertical 8 0 R >>"
+    warm = b"<0020> Tj <0020> Tj "
+    cold = b"[<00200021> -0.0 <0022> 15 <0023> -9 <0021> 0 <0020>] TJ "
+    undefined = b"[<00200024> 0 <0020> 0 <0020> 0 <0020> 0 <0020>] TJ "
+    show = b"BT /Same 11 Tf .75 -.125 0 1 5 110 Tm " + warm + cold + b"ET "
+    write_pdf(path, [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        page + b"/Resources << " + local_fonts + b" /XObject << /Outer 13 0 R >> >> /Contents 5 0 R >>",
+        page + b"/Resources << " + local_fonts + b" >> /Contents 6 0 R >>",
+        pdf_stream(
+            b"/Span << /MCID 6 >> BDC " + show + b"EMC "
+            b"q 1 0 0 1 15 20 cm /Outer Do Q "
+            b"BT /Alias 9 Tf 1 0 0 1 5 190 Tm "
+            b"q /Vertical 7 Tf <0022> Tj Q " + cold + undefined + b"<0020> Tj ET",
+        ),
+        pdf_stream(show),
+        _cid_font(10),
+        _cid_font(10, b"Identity-V"),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SharedName "
+        b"/DW 730 /W [32 [420] 34 35 530] /ToUnicode 11 0 R "
+        b"/FontDescriptor << /Type /FontDescriptor /FontName /SharedName /Flags 4 "
+        b"/FontBBox [0 -200 1000 900] /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >> "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
+        pdf_stream(b"begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                   b"3 beginbfchar\n<0020> <0041>\n<0021> <00660069>\n<0022> <D83DDE00>\nendbfchar\n"
+                   b"1 beginbfrange\n<0023> <0023> [<0020>]\nendbfrange\nendcmap"),
+        pdf_stream(b"begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                   b"1 beginbfrange\n<0020> <0023> [<03A9> <0044> <0045> <0046>]\nendbfrange\nendcmap"),
+        _cid_font(11),
+        pdf_stream(show + b"q /Inner Do Q " + show, form
+                   + b"/Resources << /Font << /Same 12 0 R >> /XObject << /Inner 14 0 R >> >>"),
+        pdf_stream(show, form),  # No local Resources: the enclosing Form is inherited.
+    ])
+    return path
+
+
+def test_bound_cid_misses_and_resource_scopes(
+    cid_resource_pdf: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if (version("pdfplumber"), version("pdfminer.six")) != ("0.11.11", "20260107"):
+        pytest.skip("native PDF interpreter requires the audited dependencies")
+    native = pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+
+    attempts = []
+    hits = []
+
+    def track_bound(seq, font, vertical, *args):
+        result = native.bound_cid_glyphs(seq, font, vertical, *args)
+        attempts.append((font, vertical, None if result is None else result[2]))
+        return result
+
+    def track_cached(seq, glyphs, *args):
+        result = native.identity_cached_glyphs(seq, glyphs, *args)
+        if result is not None:
+            hits.extend(glyph[0] for glyph in result[2])
+        return result
+
+    monkeypatch.setattr(ne, "_bound_cid_glyphs", track_bound)
+    monkeypatch.setattr(ne, "_identity_cached_glyphs", track_cached)
+    doc = extract_pdf(cid_resource_pdf)
+    assert dumps([asdict(page) for page in doc.pages]) == _stock_page_json(cid_resource_pdf, doc.id)
+    assert hits.count("A") == 3 and hits.count("Ω") == 5
+    assert len(attempts) == 7 and all(vertical is False for _, vertical, _ in attempts)
+    assert [None if glyphs is None else glyphs[0][0] for _, _, glyphs in attempts] == [
+        "A", "Ω", "Ω", "Ω", "A", None, "A",
+    ]
+    page_font, form_font = attempts[0][0], attempts[1][0]
+    assert page_font is not form_font and page_font.fontname == form_font.fontname
+    assert all(attempts[i][0] is form_font for i in (1, 2, 3))
+    assert all(attempts[i][0] is page_font for i in (4, 5, 6))
+    first = attempts[0][2]
+    assert [row[0] for row in first] == ["A", "fi", "😀", " ", "fi", "A"]
+    assert [row[3] for row in first[:4]] == pytest.approx([4.62, 8.03, 5.83, 5.83])
+    assert "(cid:36)" in [fragment.text for fragment in doc.pages[0].fragments]
+
+
+@pytest.mark.parametrize("hook", ["class-decoder", "instance-cmap", "undefined"])
+def test_bound_cid_keeps_custom_callbacks_and_stock_order(
+    cid_resource_pdf: Path, monkeypatch: pytest.MonkeyPatch, hook: str,
+) -> None:
+    if (version("pdfplumber"), version("pdfminer.six")) != ("0.11.11", "20260107"):
+        pytest.skip("native PDF interpreter requires the audited dependencies")
+    pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+    from pdfminer.cmapdb import IdentityCMap
+    from pdfminer.converter import PDFLayoutAnalyzer
+    from pdfminer.pdffont import PDFCIDFont
+
+    events = []
+    if hook == "class-decoder":
+        decode = PDFCIDFont.decode
+
+        def reverse(font, data):
+            events.append((font.vertical, data))
+            return tuple(reversed(tuple(decode(font, data))))
+
+        monkeypatch.setattr(PDFCIDFont, "decode", reverse)
+    elif hook == "instance-cmap":
+        lookup = PDFResourceManager.get_font
+
+        def bind(manager, objid, spec):
+            font = lookup(manager, objid, spec)
+            if type(font) is PDFCIDFont and type(font.cmap) is IdentityCMap:
+                cmap = font.cmap
+
+                def decode(data):
+                    events.append((font.vertical, data))
+                    return tuple(34 if cid == 32 else cid for cid in IdentityCMap.decode(cmap, data))
+
+                cmap.decode = decode
+            return font
+
+        monkeypatch.setattr(PDFResourceManager, "get_font", bind)
+    else:
+        def undefined(device, font, cid):
+            events.append((font.vertical, cid))
+            return "[missing]"
+
+        monkeypatch.setattr(PDFLayoutAnalyzer, "handle_undefined_char", undefined)
+
+    def unexpected(*args):
+        pytest.fail("A custom callback was replaced by native CID preparation")
+
+    monkeypatch.setattr(ne, "_bound_cid_glyphs", unexpected)
+    doc = extract_pdf(cid_resource_pdf)
+    native_events = events[:]
+    events.clear()
+    assert dumps([asdict(page) for page in doc.pages]) == _stock_page_json(cid_resource_pdf, doc.id)
+    assert native_events == events and events

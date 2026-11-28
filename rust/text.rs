@@ -1,7 +1,8 @@
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::{intern, prelude::*};
 
 const MAX_RUN_ITEMS: usize = 4096;
+const MAX_CID_ENTRIES: usize = 1 << 16;
 
 #[derive(Clone, Copy)]
 struct Number {
@@ -72,6 +73,18 @@ enum Item<'py> {
 
 impl<'py> Item<'py> {
     fn glyph(glyph: &Bound<'py, PyTuple>) -> PyResult<Self> {
+        if glyph.len() == 3 {
+            let width = glyph.get_borrowed_item(0)?;
+            let text = glyph.get_borrowed_item(1)?;
+            let space = glyph.get_borrowed_item(2)?;
+            if let (Ok(width), Ok(text), Ok(space)) = (
+                width.cast_exact::<PyFloat>(),
+                text.cast_exact::<PyString>(),
+                space.cast_exact::<PyBool>(),
+            ) {
+                return Ok(Self::Glyph(width.value(), text.to_owned(), space.is_true()));
+            }
+        }
         let (width, text, space) = glyph.extract()?;
         Ok(Self::Glyph(width, text, space))
     }
@@ -82,6 +95,145 @@ impl<'py> Item<'py> {
 }
 
 type TextPlan<'py> = Option<(f64, bool, Bound<'py, PyList>)>;
+
+/// Read pdfminer's resolved ToUnicode and W tables for one show. The owner
+/// keeps decoding and resource initialization. Holding live dictionaries
+/// here avoids retaining an earlier revision of either table across shows.
+struct CidMetrics<'py> {
+    unicode: Bound<'py, PyDict>,
+    widths: Bound<'py, PyDict>,
+    default_width: f64,
+    scale: f64,
+}
+
+fn metric(value: &Bound<'_, PyAny>) -> Option<f64> {
+    if let Ok(value) = value.cast_exact::<PyFloat>() {
+        return Some(value.value());
+    }
+    value.cast_exact::<PyInt>().ok()?.extract().ok()
+}
+
+impl<'py> CidMetrics<'py> {
+    fn lookup(&self, cid: u16) -> PyResult<Option<Item<'py>>> {
+        let key = cid.into_pyobject(self.unicode.py())?;
+        let Some(text) = self.unicode.get_item(&key)? else {
+            return Ok(None);
+        };
+        let Ok(text) = text.cast_into_exact::<PyString>() else {
+            return Ok(None);
+        };
+        // PDFFont.char_width prefers CID widths, then Unicode-keyed widths.
+        // A custom or malformed metric belongs to normal Python rendering.
+        let width = match self.widths.get_item(key)? {
+            Some(value) => metric(&value),
+            None => match self.widths.get_item(&text)? {
+                Some(value) => metric(&value),
+                None => Some(self.default_width),
+            },
+        };
+        Ok(width.map(|width| Item::Glyph(width * self.scale, text, cid == 32)))
+    }
+}
+
+/// Resolve codes, metrics and geometry atomically for one horizontal
+/// Identity-H show. None leaves all device and text state to the caller.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bound_cid_glyphs<'py>(
+    py: Python<'py>,
+    seq: &Bound<'py, PyAny>,
+    font: &Bound<'py, PyAny>,
+    vertical: bool,
+    matrix: &Bound<'py, PyTuple>,
+    pos: &Bound<'py, PyTuple>,
+    fontsize: f64,
+    scaling: f64,
+    charspace: f64,
+    wordspace: f64,
+    rise: f64,
+    dxscale: f64,
+    descent: f64,
+) -> PyResult<TextPlan<'py>> {
+    if vertical {
+        return Ok(None);
+    }
+    let Ok(seq) = seq.cast_exact::<PyList>() else {
+        return Ok(None);
+    };
+    if seq.is_empty() || seq.len() > MAX_RUN_ITEMS {
+        return Ok(None);
+    }
+    let unicode_map = font.getattr(intern!(py, "unicode_map"))?;
+    let Ok(unicode) = unicode_map
+        .getattr(intern!(py, "cid2unichr"))?
+        .cast_into_exact::<PyDict>()
+    else {
+        return Ok(None);
+    };
+    let Ok(widths) = font
+        .getattr(intern!(py, "widths"))?
+        .cast_into_exact::<PyDict>()
+    else {
+        return Ok(None);
+    };
+    if unicode.len() > MAX_CID_ENTRIES || widths.len() > MAX_CID_ENTRIES {
+        return Ok(None);
+    }
+    let (Some(default_width), Some(scale)) = (
+        metric(&font.getattr(intern!(py, "default_width"))?),
+        metric(&font.getattr(intern!(py, "hscale"))?),
+    ) else {
+        return Ok(None);
+    };
+    let metrics = CidMetrics {
+        unicode,
+        widths,
+        default_width,
+        scale,
+    };
+    let mut size = 0;
+    let mut items = Vec::with_capacity(seq.len());
+    for item in seq.iter() {
+        if let Ok(bytes) = item.cast_exact::<PyBytes>() {
+            let bytes = bytes.as_bytes();
+            size += bytes.len().min(MAX_RUN_ITEMS + 1);
+            if bytes.len() % 2 != 0 || size > MAX_RUN_ITEMS {
+                return Ok(None);
+            }
+            for bytes in bytes.chunks_exact(2) {
+                let Some(item) = metrics.lookup(u16::from_be_bytes([bytes[0], bytes[1]]))? else {
+                    return Ok(None);
+                };
+                items.push(item);
+            }
+        } else {
+            size += 1;
+            let Some(offset) = Item::offset(&item) else {
+                return Ok(None);
+            };
+            if size > MAX_RUN_ITEMS {
+                return Ok(None);
+            }
+            items.push(offset);
+        }
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    layout(
+        py,
+        items.into_iter().map(|item| Ok(Some(item))),
+        matrix,
+        pos,
+        fontsize,
+        scaling,
+        charspace,
+        wordspace,
+        rise,
+        dxscale,
+        descent,
+    )
+}
 
 /// Lay out one horizontal text-show operation without mutating its device.
 /// Items are either (glyph width, Unicode text, word-space flag) or TJ offsets.
