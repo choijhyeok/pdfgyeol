@@ -58,6 +58,8 @@ def bound_cid_glyphs(
     seq: Any,
     font: object,
     vertical: bool,
+    cache: dict[int, tuple[float, str, bool]],
+    remaining: int,
     matrix: tuple[float, float, float, float, float, float],
     pos: tuple[float, float],
     fontsize: float,
@@ -68,8 +70,8 @@ def bound_cid_glyphs(
     dxscale: float,
     descent: float,
 ) -> tuple[
-    float, bool,
-    list[tuple[str, float, float, float, tuple[float, float, float, float], float, float]],
+    tuple[float, bool, list[tuple[str, float, float, float, tuple[float, float, float, float], float, float]]],
+    int,
 ] | None: ...
 
 def straight_line(

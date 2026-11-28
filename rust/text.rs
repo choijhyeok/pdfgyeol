@@ -1,4 +1,6 @@
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use std::collections::HashMap;
+
 use pyo3::{intern, prelude::*};
 
 const MAX_RUN_ITEMS: usize = 4096;
@@ -45,7 +47,7 @@ fn numbers<const N: usize>(values: &Bound<'_, PyTuple>) -> Option<[Number; N]> {
         value: 0.0,
         integer: false,
     }; N];
-    for (value, output) in values.iter().zip(&mut result) {
+    for (value, output) in values.iter_borrowed().zip(&mut result) {
         *output = Number::from_python(&value)?;
     }
     Some(result)
@@ -95,6 +97,7 @@ impl<'py> Item<'py> {
 }
 
 type TextPlan<'py> = Option<(f64, bool, Bound<'py, PyList>)>;
+type CachedTextPlan<'py> = Option<((f64, bool, Bound<'py, PyList>), usize)>;
 
 /// Read pdfminer's resolved ToUnicode and W tables for one show. The owner
 /// keeps decoding and resource initialization. Holding live dictionaries
@@ -144,6 +147,8 @@ pub(crate) fn bound_cid_glyphs<'py>(
     seq: &Bound<'py, PyAny>,
     font: &Bound<'py, PyAny>,
     vertical: bool,
+    cache: &Bound<'py, PyDict>,
+    remaining: usize,
     matrix: &Bound<'py, PyTuple>,
     pos: &Bound<'py, PyTuple>,
     fontsize: f64,
@@ -153,8 +158,8 @@ pub(crate) fn bound_cid_glyphs<'py>(
     rise: f64,
     dxscale: f64,
     descent: f64,
-) -> PyResult<TextPlan<'py>> {
-    if vertical {
+) -> PyResult<CachedTextPlan<'py>> {
+    if vertical || !cache.is_exact_instance_of::<PyDict>() || cache.len() > MAX_RUN_ITEMS {
         return Ok(None);
     }
     let Ok(seq) = seq.cast_exact::<PyList>() else {
@@ -193,6 +198,8 @@ pub(crate) fn bound_cid_glyphs<'py>(
     };
     let mut size = 0;
     let mut items = Vec::with_capacity(seq.len());
+    let mut pending = HashMap::new();
+    let remaining = remaining.min(MAX_RUN_ITEMS - cache.len());
     for item in seq.iter() {
         if let Ok(bytes) = item.cast_exact::<PyBytes>() {
             let bytes = bytes.as_bytes();
@@ -201,10 +208,17 @@ pub(crate) fn bound_cid_glyphs<'py>(
                 return Ok(None);
             }
             for bytes in bytes.chunks_exact(2) {
-                let Some(item) = metrics.lookup(u16::from_be_bytes([bytes[0], bytes[1]]))? else {
+                let cid = u16::from_be_bytes([bytes[0], bytes[1]]);
+                let Some(Item::Glyph(width, text, space)) = metrics.lookup(cid)? else {
                     return Ok(None);
                 };
-                items.push(item);
+                if pending.len() < remaining
+                    && !pending.contains_key(&cid)
+                    && !cache.contains(cid)?
+                {
+                    pending.insert(cid, (width, text.clone(), space));
+                }
+                items.push(Item::Glyph(width, text, space));
             }
         } else {
             size += 1;
@@ -220,7 +234,7 @@ pub(crate) fn bound_cid_glyphs<'py>(
     if items.is_empty() {
         return Ok(None);
     }
-    layout(
+    let plan = layout(
         py,
         items.into_iter().map(|item| Ok(Some(item))),
         matrix,
@@ -232,7 +246,16 @@ pub(crate) fn bound_cid_glyphs<'py>(
         rise,
         dxscale,
         descent,
-    )
+    )?;
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    // Only publish page-local metrics after every glyph has been accepted.
+    let added = pending.len();
+    for (cid, glyph) in pending {
+        cache.set_item(cid, glyph)?;
+    }
+    Ok(Some((plan, added)))
 }
 
 /// Lay out one horizontal text-show operation without mutating its device.

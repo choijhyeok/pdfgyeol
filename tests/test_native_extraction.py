@@ -562,10 +562,18 @@ def test_bound_cid_misses_and_resource_scopes(
 
     attempts = []
     hits = []
+    added = []
 
-    def track_bound(seq, font, vertical, *args):
-        result = native.bound_cid_glyphs(seq, font, vertical, *args)
-        attempts.append((font, vertical, None if result is None else result[2]))
+    def track_bound(seq, font, vertical, cache, remaining, *args):
+        before = cache.copy()
+        result = native.bound_cid_glyphs(seq, font, vertical, cache, remaining, *args)
+        attempts.append((font, vertical, None if result is None else result[0][2]))
+        if result is None:
+            assert cache == before
+        else:
+            assert set(cache).issuperset(before)
+            assert len(cache) - len(before) == result[1]
+            added.append(result[1])
         return result
 
     def track_cached(seq, glyphs, *args):
@@ -583,6 +591,7 @@ def test_bound_cid_misses_and_resource_scopes(
     assert [None if glyphs is None else glyphs[0][0] for _, _, glyphs in attempts] == [
         "A", "Ω", "Ω", "Ω", "A", None, "A",
     ]
+    assert added == [3, 3, 0, 0, 0, 3]
     page_font, form_font = attempts[0][0], attempts[1][0]
     assert page_font is not form_font and page_font.fontname == form_font.fontname
     assert all(attempts[i][0] is form_font for i in (1, 2, 3))
@@ -646,3 +655,39 @@ def test_bound_cid_keeps_custom_callbacks_and_stock_order(
     events.clear()
     assert dumps([asdict(page) for page in doc.pages]) == _stock_page_json(cid_resource_pdf, doc.id)
     assert native_events == events and events
+
+
+def test_form_lookup_can_replace_an_already_warm_page_decoder(
+    cid_resource_pdf: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if (version("pdfplumber"), version("pdfminer.six")) != ("0.11.11", "20260107"):
+        pytest.skip("native PDF interpreter requires the audited dependencies")
+    pytest.importorskip("pdfgyeol._native")
+    from pdfminer.cmapdb import IdentityCMap
+
+    lookup = PDFResourceManager.get_font
+    bound = {}
+    events = []
+
+    def bind(manager, objid, spec):
+        font = lookup(manager, objid, spec)
+        if objid == 7:
+            bound[manager] = font
+        if objid == 12:
+            cmap = bound[manager].cmap
+            events.append("replace decoder")
+
+            def decode(data):
+                events.append(data)
+                return tuple(33 if cid == 32 else cid for cid in IdentityCMap.decode(cmap, data))
+
+            cmap.decode = decode
+        return font
+
+    monkeypatch.setattr(PDFResourceManager, "get_font", bind)
+    doc = extract_pdf(cid_resource_pdf)
+    native_events = events[:]
+    events.clear()
+    assert dumps([asdict(page) for page in doc.pages]) == _stock_page_json(cid_resource_pdf, doc.id)
+    assert native_events == events
+    assert events[0] == "replace decoder" and b"\x00\x20" in events[1:]

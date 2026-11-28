@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Sequence
-from types import FunctionType
+from types import BuiltinFunctionType, FunctionType
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from pdfminer import casting, cmapdb, converter, layout, pdffont, settings
@@ -72,8 +72,9 @@ else:
     _identity_cached_glyphs = identity_cached_glyphs
 
 _bound_cid_glyphs: Callable[
-    [PDFTextSeq, PDFCIDFont, bool, Matrix, Point, float, float, float, float, float, float, float],
-    _TextPlan | None,
+    [PDFTextSeq, PDFCIDFont, bool, dict[int, _Glyph], int, Matrix, Point,
+     float, float, float, float, float, float, float],
+    tuple[_TextPlan, int] | None,
 ] | None
 try:
     from ._native import bound_cid_glyphs
@@ -127,6 +128,8 @@ _CID_METHODS = (
     (PDFPageAggregatorWithMarkedContent, "handle_undefined_char", converter),
     (converter.PDFLayoutAnalyzer, "render_char", converter),
     (LTChar, "__init__", layout),
+    (LTContainer, "add", layout),
+    (LTContainer, "extend", layout),
 )
 _CID_ORIGINALS = tuple(
     (owner, name, fn, fn.__code__)
@@ -145,14 +148,16 @@ _IDENTITY_DECODE_CODE = getattr(_IDENTITY_DECODE, "__code__", None)
 _STOCK_DECODERS = (
     getattr(_CID_DECODE_CODE, "co_filename", None) == pdffont.__file__
     and getattr(_IDENTITY_DECODE_CODE, "co_filename", None) == cmapdb.__file__
-    and getattr(_UNPACK, "__module__", None) == "_struct"
+    and type(_UNPACK) is BuiltinFunctionType
+    and _UNPACK.__module__ == "_struct" and _UNPACK.__name__ == "unpack"
 )
 
 
 def _stock_cid_hooks() -> bool:
     return (len(_CID_ORIGINALS) == len(_CID_METHODS)
             and pdffont.safe_float is _SAFE_FLOAT
-            and converter.LTChar is LTChar
+            and getattr(getattr(_SAFE_FLOAT, "__code__", None), "co_filename", None) == casting.__file__
+            and converter.LTChar is LTChar and LTChar.__new__ is object.__new__
             and all(getattr(owner, name, None) is fn and fn.__code__ is code
                     for owner, name, fn, code in _CID_ORIGINALS))
 
@@ -335,27 +340,29 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                 and not settings.STRICT
                 and not _TEXT_LOGGERS[0].isEnabledFor(logging.DEBUG)
                 and not _TEXT_LOGGERS[1].isEnabledFor(logging.DEBUG)):
-            cid_font = font if type(font) is PDFCIDFont and type(font.cmap) is IdentityCMap else None
+            cid_font = font if type(font) is PDFCIDFont else None
+            cmap = cid_font.cmap if cid_font is not None else None
+            if type(cmap) is not IdentityCMap:
+                cid_font = None
             if cid_font is not None and (not _STOCK_DECODERS or PDFCIDFont.decode is not _CID_DECODE
                     or IdentityCMap.decode is not _IDENTITY_DECODE
                     or _CID_DECODE.__code__ is not _CID_DECODE_CODE
                     or _IDENTITY_DECODE.__code__ is not _IDENTITY_DECODE_CODE
                     or cmapdb.struct.unpack is not _UNPACK
-                    or "decode" in vars(cid_font) or "decode" in vars(cid_font.cmap)):
+                    or "decode" in cid_font.__dict__ or "decode" in cmap.__dict__):
                 return super().render_string_horizontal(
                     seq, matrix, pos, font, fontsize, scaling, charspace, wordspace,
                     rise, dxscale, ncs, graphicstate,
                 )
-            if _identity_cached_glyphs is not None and cid_font is not None:
-                cached_glyphs = self._font_glyphs.get(font)
-                if cached_glyphs:
-                    try:
-                        plan = _identity_cached_glyphs(
-                            seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace, wordspace,
-                            rise, dxscale, font.get_descent(),
-                        )
-                    except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
-                        pass
+            cached_glyphs = self._font_glyphs.get(font) if cid_font is not None else None
+            if _identity_cached_glyphs is not None and cached_glyphs:
+                try:
+                    plan = _identity_cached_glyphs(
+                        seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace, wordspace,
+                        rise, dxscale, font.get_descent(),
+                    )
+                except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
+                    pass
             if (plan is None and cid_font is not None and _bound_cid_glyphs is not None
                     and type(seq) is list and len(seq) >= _MIN_BOUND_CID_ITEMS
                     and cid_font.vertical is False
@@ -372,11 +379,19 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                         and type(item) in (LTPage, LTFigure)
                         and getattr(item.add, "__func__", None) is _LT_ADD
                         and getattr(item.extend, "__func__", None) is _LT_EXTEND):
-                    plan = _bound_cid_glyphs(
-                        seq, cid_font, cid_font.vertical,
+                    cache = cached_glyphs if cached_glyphs is not None else {}
+                    prepared = _bound_cid_glyphs(
+                        seq, cid_font, cid_font.vertical, cache,
+                        _MAX_CACHED_GLYPHS - self._cached_glyph_count,
                         matrix, pos, fontsize, scaling, charspace, wordspace,
                         rise, dxscale, font.get_descent(),
                     )
+                    if prepared is not None:
+                        plan, added = prepared
+                        if added:
+                            if cached_glyphs is None:
+                                self._font_glyphs[font] = cache
+                            self._cached_glyph_count += added
                 if plan is None:
                     return super().render_string_horizontal(
                         seq, matrix, pos, font, fontsize, scaling, charspace, wordspace,
