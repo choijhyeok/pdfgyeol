@@ -11,9 +11,11 @@ from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdftypes import PDFStream
 from pdfminer.psparser import LIT
+from pdfminer.utils import MATRIX_IDENTITY
 from pdfplumber.utils.exceptions import PdfminerException
 
 from pdfgyeol import _page_form, _resolver, parse_pdf
+from pdfgyeol._native_extraction import NativeInterpreter, NativePageAggregator
 from pdfgyeol.extraction import _NativePage, _layout_leaves
 from test_extraction import write_pdf
 from test_native_container import _stream, make_pdf
@@ -153,6 +155,71 @@ def test_custom_inheritance_collection_keeps_stock_walk(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_page_form, "_new_tree", unexpected)
     assert _page_form._parse_page_form(path) == expected
+
+
+def test_leaf_resolution_can_change_the_inheritance_set(tmp_path, monkeypatch):
+    path = tmp_path / "garden.pdf"
+    make_nested_pages(path)
+    getobj = _resolver._ResolverDocument.getobj
+    original = PDFPage.INHERITABLE_ATTRS
+
+    def resolve(document, objid):
+        result = getobj(document, objid)
+        if objid == 4:
+            PDFPage.INHERITABLE_ATTRS = original - {"Rotate"}
+        return result
+
+    monkeypatch.setattr(_resolver._ResolverDocument, "getobj", resolve)
+    for open_pdf in (_resolver._open_resolver, _page_form._open_page_form):
+        monkeypatch.setattr(PDFPage, "INHERITABLE_ATTRS", original)
+        with path.open("rb") as source, open_pdf(source, password=None) as pdf:
+            assert [(p.page_obj.pageid, p.page_obj.rotate) for p in pdf.pages] == [(4, 0), (3, 0)]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_form_end_uses_device_replaced_inside_begin(tmp_path, monkeypatch, fail):
+    path = tmp_path / "garden.pdf"
+    make_resource_pdf(path, compressed=False, classic=True)
+    error = ValueError("end preview")
+    for interpreter_type in (NativeInterpreter, _page_form._FormInterpreter):
+        with path.open("rb") as source, _page_form._open_page_form(source, password=None) as pdf:
+            device = NativePageAggregator(pdf.rsrcmgr, pageno=1, laparams=None)
+            interp = interpreter_type(pdf.rsrcmgr, device)
+            interp.init_resources(pdf.doc.getobj(16))
+            interp.init_state(MATRIX_IDENTITY)
+            interp.xobjmap = {"Leaf": pdf.doc.getobj(7)}
+            device.begin_page(pdf.pages[0].page_obj, MATRIX_IDENTITY)
+            events = []
+            begin_figure, end_figure = device.begin_figure, device.end_figure
+            child = interp.subinterp()
+            render_contents = child.render_contents
+
+            class Relay:
+                def end_figure(self, name):
+                    events.append("relay.end")
+                    if fail:
+                        raise error
+                    end_figure(name)
+
+            def begin(*args):
+                events.append("original.begin")
+                interp.device = Relay()
+                begin_figure(*args)
+
+            def render(*args, **kwargs):
+                events.append("render")
+                render_contents(*args, **kwargs)
+
+            monkeypatch.setattr(interp, "subinterp", lambda: child)
+            monkeypatch.setattr(device, "begin_figure", begin)
+            monkeypatch.setattr(child, "render_contents", render)
+            if fail:
+                with pytest.raises(ValueError) as raised:
+                    interp.do_Do(LIT("Leaf"))
+                assert raised.value is error
+            else:
+                interp.do_Do(LIT("Leaf"))
+            assert events == ["original.begin", "render", "relay.end"]
 
 
 def test_hybrid_uses_existing_tree_and_form_pipeline(tmp_path, monkeypatch):

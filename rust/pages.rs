@@ -13,7 +13,7 @@ struct Branch {
 pub(crate) struct PageTree {
     branches: Vec<Branch>,
     seen: Py<PySet>,
-    inheritable: Py<PySet>,
+    page_class: Py<PyAny>,
     branch_type: Py<PyAny>,
     leaf_type: Py<PyAny>,
 }
@@ -27,7 +27,7 @@ impl PageTree {
         py: Python<'_>,
         root: Py<PyAny>,
         catalog: Py<PyDict>,
-        inheritable: Py<PySet>,
+        page_class: Py<PyAny>,
         branch_type: Py<PyAny>,
         leaf_type: Py<PyAny>,
     ) -> PyResult<Self> {
@@ -37,7 +37,7 @@ impl PageTree {
                 inherited_from: catalog,
             }],
             seen: PySet::empty(py)?.unbind(),
-            inheritable,
+            page_class,
             branch_type,
             leaf_type,
         })
@@ -63,7 +63,13 @@ impl PageTree {
             }
             self.seen.bind(py).add(&id)?;
             for (key, value) in branch.inherited_from.bind(py).iter() {
-                if self.inheritable.bind(py).contains(&key)? && !attrs.contains(&key)? {
+                if self
+                    .page_class
+                    .bind(py)
+                    .getattr("INHERITABLE_ATTRS")?
+                    .contains(&key)?
+                    && !attrs.contains(&key)?
+                {
                     attrs.set_item(key, value)?;
                 }
             }
@@ -136,6 +142,8 @@ pub(crate) fn execute_xobject(
     kwargs.set_item("ctm", ctm)?;
     let streams = PyList::new(py, [stream])?;
     child.call_method("render_contents", (resources, streams), Some(&kwargs))?;
-    device.call_method1("end_figure", (name,))?;
+    interpreter
+        .getattr("device")?
+        .call_method1("end_figure", (name,))?;
     Ok(true)
 }

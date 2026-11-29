@@ -198,7 +198,7 @@ class _PageTreePDF(_ContainerPDF):
                 labels = doc.get_page_labels()
             except PDFNoPageLabels:
                 labels = repeat(None)
-            tree = start(doc.catalog["Pages"], doc.catalog, PDFPage.INHERITABLE_ATTRS, LITERAL_PAGES, LITERAL_PAGE)
+            tree = start(doc.catalog["Pages"], doc.catalog, PDFPage, LITERAL_PAGES, LITERAL_PAGE)
             leaves = False
             while (node := tree.next_page(resolve, list_value, settings.STRICT)) is not None:
                 objid, attrs = node

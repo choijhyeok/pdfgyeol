@@ -4,7 +4,7 @@ from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
 class PageTree:
-    def __init__(self, root: object, catalog: dict[str, Any], inheritable: set[str],
+    def __init__(self, root: object, catalog: dict[str, Any], page_class: type,
                  branch_type: object, leaf_type: object) -> None: ...
     def next_page(
         self, resolve_node: Callable[[object], tuple[int, dict[str, Any]]],
