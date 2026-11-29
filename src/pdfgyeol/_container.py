@@ -167,8 +167,6 @@ class _ContainerDocument(PDFDocument):
             )
             if plan is None:
                 return self._stock_member(data, stream_id, count, index)
-            self._member_plans[stream_id] = (stream, data, count, plan)
-            self._member_bytes += len(data)
         else:
             current_stream, data, count, plan = entry
             if current_stream is not stream:
@@ -176,11 +174,15 @@ class _ContainerDocument(PDFDocument):
 
         result = plan.member(index, objid, psparser.LIT, psparser.KWD, self._member_ref)
         if result is not None:
+            if entry is None:
+                self._member_plans[stream_id] = (stream, data, count, plan)
+                self._member_bytes += len(data)
             # Stock getobj places the actual value and type-2 generation in
             # its normal document cache, including references and identity.
             return result[0]
-        del self._member_plans[stream_id]
-        self._member_bytes -= len(data)
+        if entry is not None:
+            del self._member_plans[stream_id]
+            self._member_bytes -= len(data)
         return self._stock_member(data, stream_id, count, index)
 
     def _stock_member(self, data: bytes, stream_id: int, count: int, index: int) -> object:

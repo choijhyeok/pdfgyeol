@@ -329,7 +329,7 @@ def extract_pdf(
 
     `native_container` opts into the experimental local-file container for
     binary xref lookup and compressed members on audited dependency versions.
-    The default uses the pdfplumber and pdfminer parser extension points.
+    Use the default when installing custom binary lookup or member parsers.
     """
     # Hash and parse the same open file, without loading the whole file into memory.
     with Path(path).open("rb") as stream:

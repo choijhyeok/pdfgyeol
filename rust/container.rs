@@ -269,22 +269,53 @@ impl<'a> Member<'a> {
 
     fn string(&mut self) -> Option<Value<'a>> {
         let mut depth = 1;
-        for (at, &byte) in self.data.iter().enumerate() {
+        let mut bytes = Vec::new();
+        while let Some((&byte, rest)) = self.data.split_first() {
+            self.data = rest;
             match byte {
-                b'\\' => return None, // stock owns escaped strings
+                b'\\' => {
+                    bytes.push(self.escape()?);
+                    continue;
+                }
                 b'(' => depth += 1,
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        let value = self.data[..at].to_vec();
-                        self.data = &self.data[at + 1..];
-                        return Some(Value::Bytes(value));
+                        return Some(Value::Bytes(bytes));
                     }
                 }
                 _ => {}
             }
+            bytes.push(byte);
         }
         None
+    }
+
+    fn escape(&mut self) -> Option<u8> {
+        let (&byte, rest) = self.data.split_first()?;
+        self.data = rest;
+        match byte {
+            b'b' => Some(8),
+            b't' => Some(b'\t'),
+            b'n' => Some(b'\n'),
+            b'f' => Some(12),
+            b'r' => Some(b'\r'),
+            b'(' | b')' | b'\\' => Some(byte),
+            b'0'..=b'7' => {
+                let mut code = u16::from(byte - b'0');
+                for _ in 0..2 {
+                    let Some((&digit @ b'0'..=b'7', rest)) = self.data.split_first() else {
+                        break;
+                    };
+                    code = 8 * code + u16::from(digit - b'0');
+                    self.data = rest;
+                }
+                u8::try_from(code).ok()
+            }
+            // Escaped line endings can depend on stock's stream-buffer
+            // boundaries. Keep those with its object stream parser.
+            _ => None,
+        }
     }
 
     fn hex(&mut self) -> Option<Value<'a>> {

@@ -108,6 +108,14 @@ def test_each_native_character_once_with_style_and_coordinates(garden_pdf):
     assert title.advance > 0
 
 
+def test_experimental_container_falls_back_without_native(garden_pdf, monkeypatch):
+    from pdfgyeol import _container
+
+    monkeypatch.setattr(_container, "_index_xref", None)
+    assert extract_pdf(garden_pdf, native_container=True) == extract_pdf(garden_pdf)
+    assert parse_pdf(garden_pdf, native_container=True) == parse_pdf(garden_pdf)
+
+
 def test_raw_table_rulings_shapes_and_bezier_not_duplicated(garden_pdf):
     page = extract_pdf(garden_pdf).pages[0]
     assert [vector.kind for vector in page.vectors] == ["line"] * 6 + ["rect", "curve"]
