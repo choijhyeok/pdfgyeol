@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from math import isfinite
 from pathlib import Path
 from types import GeneratorType, MemberDescriptorType
 from typing import TYPE_CHECKING
@@ -81,8 +82,9 @@ def _native_groups(page: Page, config: LayoutConfig) -> _Groups | None:
     if prepare is not None and _eligible(page, config):
         try:
             items, tolerance = page.fragments, config.line_tolerance
+            ruling = config.ruling_tolerance
             valid = (
-                type(config.ruling_tolerance) in (int, float)
+                (type(ruling) is int or (type(ruling) is float and isfinite(ruling)))
                 and type(config.minimum_column_lines) is int
                 and type(config.max_table_edges) is int
                 and type(config.max_intersections) is int

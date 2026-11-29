@@ -111,6 +111,8 @@ def test_mixed_invalid_settings_keep_stock_validation_order():
     object.__delattr__(config, "ruling_tolerance")
     with pytest.raises(ValueError, match="Layout tolerances"):
         _native_layout._infer_native(page, config)
+    for nonfinite in (float("inf"), float("nan")):
+        assert _native_layout._native_groups(page, LayoutConfig(ruling_tolerance=nonfinite)) is None
 
 
 def test_default_config_factory_uses_current_python_binding(monkeypatch):
