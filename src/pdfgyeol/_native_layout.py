@@ -69,6 +69,7 @@ class _Groups:
 
     def _current(self, config: LayoutConfig) -> bool:
         if (layout._line_groups is not layout._PYTHON_LINE_GROUPS or type(config) is not LayoutConfig
+                or layout.floor is not layout._PYTHON_FLOOR or layout.median is not layout._PYTHON_MEDIAN
                 or not _group_slots()):
             return False
         try:
@@ -100,7 +101,7 @@ class _Groups:
                       config: LayoutConfig) -> list[TextFragment]:
         if (_select_cells and type(band) is list and fragments is self.fragments
                 and layout._center_in is layout._PYTHON_CENTER_IN
-                and BBox.__eq__ is _BBOX_VALUE_EQUAL and BBox.__ne__ is object.__ne__
+                and vars(BBox).get("__eq__") is _BBOX_VALUE_EQUAL and "__ne__" not in vars(BBox)
                 and self._current(config)):
             indices = self.prepared.neighbor_indices(band, label, BBox)
             if indices is not None:

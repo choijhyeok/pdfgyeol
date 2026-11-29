@@ -3,8 +3,8 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
-from math import floor
-from statistics import median
+from math import floor as floor
+from statistics import median as median
 from typing import Any, Protocol
 
 from pdfplumber.table import cells_to_tables, edges_to_intersections, intersections_to_cells, merge_edges
@@ -86,6 +86,8 @@ class _LineGrouper(Protocol):
 
 _PrepareGroups = Callable[[Page, LayoutConfig], _LineGrouper | None]
 _PYTHON_LINE_GROUPS = _line_groups
+_PYTHON_FLOOR = floor
+_PYTHON_MEDIAN = median
 
 
 @dataclass
@@ -213,10 +215,11 @@ def _grids(
     grids: list[_Grid] = []
     for boxes in cells_to_tables(intersections_to_cells(intersections)):
         cells = [BBox(*(float(n) for n in box)) for box in boxes]
-        if group_lines is None:
-            cells, inferred = _split_unruled_rows(cells, page.fragments, config)
+        split = _split_unruled_rows
+        if group_lines is None or split is not _PYTHON_SPLIT_ROWS:
+            cells, inferred = split(cells, page.fragments, config)
         else:
-            cells, inferred = _split_unruled_rows(cells, page.fragments, config, group_lines)
+            cells, inferred = split(cells, page.fragments, config, group_lines)
         cells.sort(key=lambda b: (b.top, b.x0, b.bottom, b.x1))
         bbox = _union(cells)
         vector_ids = tuple(v.id for v in page.vectors if _contains(bbox, v.bbox, tolerance))
@@ -423,8 +426,9 @@ class _Builder:
         self.config = config
         self.warnings: list[str] = []
         self.group_lines = group_lines
-        self.grids = (_grids(page, config, self.warnings) if group_lines is None
-                      else _grids(page, config, self.warnings, group_lines))
+        grids = _grids
+        self.grids = (grids(page, config, self.warnings) if group_lines is None or grids is not _PYTHON_GRIDS
+                      else grids(page, config, self.warnings, group_lines))
         self.lines: list[TextLine] = []
         self.regions: list[Region] = []
         self.tables: list[Table] = []
@@ -534,6 +538,13 @@ def infer_page(page: Page, config: LayoutConfig | None = None) -> PageLayout:
 
 _PYTHON_GRIDS = _grids
 _PYTHON_SPLIT_ROWS = _split_unruled_rows
+_PYTHON_BUILDER = _Builder
+_PYTHON_BUILDER_INIT = _Builder.__init__
+
+
+def _stock_builder(factory: type[_Builder]) -> bool:
+    return (factory is _PYTHON_BUILDER and vars(factory).get("__init__") is _PYTHON_BUILDER_INIT
+            and "__new__" not in vars(factory))
 
 
 def _infer_page(
@@ -542,8 +553,10 @@ def _infer_page(
     config = config or LayoutConfig()
     if config.line_tolerance <= 0 or config.ruling_tolerance <= 0 or config.minimum_column_lines < 1:
         raise ValueError("Layout tolerances and minimum column support must be positive")
-    group_lines = prepare_groups(page, config) if prepare_groups is not None else None
-    builder = _Builder(page, config) if group_lines is None else _Builder(page, config, group_lines)
+    group_lines = prepare_groups(page, config) if prepare_groups is not None and _stock_builder(_Builder) else None
+    factory = _Builder
+    builder = (factory(page, config) if group_lines is None or not _stock_builder(factory)
+               else factory(page, config, group_lines))
     reading_order = builder.content(None, page.id)
     result = PageLayout(page.id, tuple(builder.lines), tuple(builder.regions), tuple(builder.tables),
                         reading_order, tuple(builder.alternatives), tuple(builder.warnings))
