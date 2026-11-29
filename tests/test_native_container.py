@@ -6,6 +6,7 @@ from collections import Counter
 
 import pdfplumber
 import pytest
+from pdfminer import pdfdocument
 from pdfminer.pdfdocument import PDFDocument, PDFXRefStream
 from pdfminer.pdfexceptions import PDFKeyError
 from pdfminer.pdfparser import PDFStreamParser
@@ -232,20 +233,28 @@ def test_owned_member_fallback_reuses_filter_data(tmp_path, monkeypatch):
     path = tmp_path / "garden.pdf"
     make_pdf(path)
     filter_data = PDFStream.get_data
+    stock_parser = pdfdocument.PDFStreamParser
     calls = Counter()
+    fallback_inputs = []
 
     def instrument(stream):
         calls[stream.objid] += 1
         return filter_data(stream)
 
+    def fallback(data):
+        fallback_inputs.append(id(data))
+        return stock_parser(data)
+
     monkeypatch.setattr(PDFStream, "get_data", instrument)
+    monkeypatch.setattr(pdfdocument, "PDFStreamParser", fallback)
     with path.open("rb") as fp, _container.open_container(fp, password=None) as pdf:
         doc = pdf.doc
         item = doc.getobj(6)
-        assert calls[5] == 1
+        assert calls[5] == 1 and not fallback_inputs
         assert doc.getobj(8)["Label"] == b"gardenplot"
         assert doc.getobj(6) is item
         assert calls[5] == 1
+        assert fallback_inputs == [id(doc.getobj(5).data)]
 
 
 def test_audit_and_file_callbacks_match_with_native_lookup(tmp_path):

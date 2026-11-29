@@ -6,7 +6,7 @@ from io import BufferedReader
 from typing import TYPE_CHECKING, Any, Callable
 
 import pdfplumber
-from pdfminer import pdfparser, psparser, settings
+from pdfminer import pdfdocument, pdfparser, psparser, settings
 from pdfminer.pdfdocument import LITERAL_OBJSTM, PDFBaseXRef, PDFDocument, PDFXRefStream
 from pdfminer.pdfexceptions import PDFKeyError
 from pdfminer.pdfinterp import PDFResourceManager
@@ -188,7 +188,8 @@ class _ContainerDocument(PDFDocument):
     def _stock_member(self, data: bytes, stream_id: int, count: int, index: int) -> object:
         # The fallback takes the same decoded bytes, so a stream filter
         # callback is called once even when a member declines native decoding.
-        parser = PDFStreamParser(data)
+        factory: Callable[[bytes], PDFStreamParser] = getattr(pdfdocument, "PDFStreamParser")
+        parser = factory(data)
         parser.set_document(self)
         objects: list[object] = []
         try:
@@ -241,6 +242,7 @@ def open_container(stream: BufferedReader, *, password: str | None) -> PDF:
         or _index_xref is None or _index_members is None or settings.STRICT
         or getattr(pdfplumber.pdf, "PDFDocument") is not PDFDocument
         or getattr(pdfplumber.pdf, "PDFParser") is not PDFParser
+        or getattr(pdfplumber.pdf, "PDFResourceManager") is not PDFResourceManager
         or any(logger.isEnabledFor(logging.DEBUG) for logger in _LOGGERS)
     ):
         return pdfplumber.open(stream, password=password)
