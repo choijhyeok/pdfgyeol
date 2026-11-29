@@ -318,12 +318,18 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
     )
 
 
-def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
+def extract_pdf(
+    path: str | Path, *, password: str | None = None, native_container: bool = False,
+) -> Document:
     """Read all pages; propagate I/O/password/parser errors rather than invent blank pages.
 
     IDs use file SHA-256 + schema namespace + page/type/source index. Native char
     order and original text are retained, without sorting, filtering, deduplication,
     word extraction or Unicode normalization. This order is NOT reading order.
+
+    `native_container` opts into the experimental local-file container for
+    binary xref lookup and compressed members on audited dependency versions.
+    The default uses the pdfplumber and pdfminer parser extension points.
     """
     # Hash and parse the same open file, without loading the whole file into memory.
     with Path(path).open("rb") as stream:
@@ -344,7 +350,13 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
 
             if native_available():
                 page_class = _NativePage
-        with pdfplumber.open(stream, password=password) as pdf:
+        if native_container and project_chars:
+            from ._container import open_container
+
+            pdf = open_container(stream, password=password)
+        else:
+            pdf = pdfplumber.open(stream, password=password)
+        with pdf:
             pages = []
             for source in pdf.pages:
                 if project_chars:

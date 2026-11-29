@@ -3,6 +3,21 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+class BinaryXRef:
+    def position(self, objid: int) -> tuple[int | None, int, int] | None: ...
+
+def index_binary_xref(
+    data: bytes, widths: tuple[int, int, int], sections: list[tuple[int, int]],
+) -> BinaryXRef | None: ...
+
+class ObjectStream:
+    def member(
+        self, index: int, objid: int, literal: Callable[[str], object],
+        keyword: Callable[[bytes], object], reference: Callable[[int], object],
+    ) -> tuple[object] | None: ...
+
+def index_object_stream(data: bytes, count: int, first: int) -> ObjectStream | None: ...
+
 def parse_content(
     data: bytes,
     literal: Callable[[str | bytes], Any],
