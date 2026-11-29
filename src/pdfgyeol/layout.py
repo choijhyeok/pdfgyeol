@@ -10,7 +10,8 @@ from typing import Any
 from pdfplumber.table import cells_to_tables, edges_to_intersections, intersections_to_cells, merge_edges
 
 from .layout_models import (
-    LayoutConfig, PageLayout, ReadingAlternative, ReadingCandidate, Region,
+    LayoutConfig as LayoutConfig,
+    PageLayout, ReadingAlternative, ReadingCandidate, Region,
     Table, TableCell, TableRow, TextLine,
 )
 from .models import BBox, Page, TextFragment
