@@ -12,7 +12,7 @@ from typing import Any
 from .decision import DecisionClient, DecisionConfig, DecisionProvider, DecisionRecord, resolve_page
 from .extraction import extract_pdf
 from .insurance import InsuranceAnnotations, annotate_insurance
-from .layout import infer_page
+from .layout import infer_page as infer_page
 from .layout_models import LayoutConfig, PageLayout, TextLine, _ordered_line_ids
 from .models import Document, Page, TextFragment
 

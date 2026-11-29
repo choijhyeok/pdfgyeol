@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from math import isfinite
 from pathlib import Path
-from types import GeneratorType, MemberDescriptorType
+from types import MemberDescriptorType
 from typing import TYPE_CHECKING
 
-from . import layout
+from . import api, layout
 from ._page_form import _extract_page_form
 from .layout_models import LayoutConfig, PageLayout
 from .models import BBox, Page, TextFragment, TextStyle
@@ -38,18 +38,21 @@ def _plain_slots(cls: type, *fields: str) -> bool:
     return True
 
 
+def _group_slots() -> bool:
+    return (_plain_slots(TextFragment, "bbox", "style", "source_index")
+            and _plain_slots(BBox, "top", "bottom", "x0", "x1")
+            and _plain_slots(TextStyle, "size", "upright")
+            and _plain_slots(LayoutConfig, "line_tolerance"))
+
+
 def _eligible(page: Page, config: LayoutConfig) -> bool:
-    # These are the fields read before calling the original layout logic.
-    # Exact member descriptors allow checking them without running accessors.
     return (
         type(page) is Page and type(config) is LayoutConfig
         and layout.LayoutConfig is LayoutConfig
-        and _plain_slots(Page, "fragments")
-        and _plain_slots(LayoutConfig, "line_tolerance", "ruling_tolerance", "minimum_column_lines",
+        and _plain_slots(Page, "fragments", "vectors")
+        and _plain_slots(LayoutConfig, "ruling_tolerance", "minimum_column_lines",
                          "max_table_edges", "max_intersections")
-        and _plain_slots(TextFragment, "bbox", "style", "source_index")
-        and _plain_slots(BBox, "top", "bottom", "x0", "x1")
-        and _plain_slots(TextStyle, "size", "upright")
+        and _group_slots()
         and layout._line_groups is layout._PYTHON_LINE_GROUPS
         and layout._grids is layout._PYTHON_GRIDS
         and layout._split_unruled_rows is layout._PYTHON_SPLIT_ROWS
@@ -57,20 +60,37 @@ def _eligible(page: Page, config: LayoutConfig) -> bool:
 
 
 class _Groups:
-    def __init__(self, prepared: LinePage) -> None:
+    def __init__(self, prepared: LinePage, fragments: tuple[TextFragment, ...], tolerance: float) -> None:
         self.prepared = prepared
+        self.fragments = fragments
+        self.tolerance = tolerance
+
+    def _current(self, config: LayoutConfig) -> bool:
+        if (layout._line_groups is not layout._PYTHON_LINE_GROUPS or type(config) is not LayoutConfig
+                or not _group_slots()):
+            return False
+        try:
+            tolerance = config.line_tolerance
+        except AttributeError:
+            return False
+        return type(tolerance) in (int, float) and tolerance == self.tolerance
 
     def __call__(self, fragments: Iterable[TextFragment], config: LayoutConfig) -> list[list[TextFragment]]:
-        if layout._line_groups is not layout._PYTHON_LINE_GROUPS:
-            return layout._line_groups(fragments, config)
-        # Cell refinement generates a subset. Consume it once, in the same
-        # order used by the Python sort, and keep references to the originals.
-        if type(fragments) is list or type(fragments) is tuple:
-            items = fragments
-        elif type(fragments) is GeneratorType:
-            items = list(fragments)
-        else:
-            return layout._line_groups(fragments, config)
+        if (type(fragments) is list or type(fragments) is tuple) and self._current(config):
+            return self._project(fragments, config)
+        return layout._line_groups(fragments, config)
+
+    def for_label(self, label: BBox, fragments: tuple[TextFragment, ...],
+                  config: LayoutConfig) -> list[list[TextFragment]]:
+        stock = layout._line_groups
+        if (fragments is not self.fragments or layout._center_in is not layout._PYTHON_CENTER_IN
+                or type(label) is not BBox or not self._current(config)
+                or not all(type(value) in (int, float) for value in (label.x0, label.top, label.x1, label.bottom))):
+            return stock((fragment for fragment in fragments if layout._center_in(label, fragment)), config)
+        return self._project([fragment for fragment in fragments if layout._center_in(label, fragment)], config)
+
+    def _project(self, items: list[TextFragment] | tuple[TextFragment, ...],
+                 config: LayoutConfig) -> list[list[TextFragment]]:
         indices = self.prepared.groups(items)
         if indices is None:
             return layout._line_groups(items, config)
@@ -96,14 +116,16 @@ def _native_groups(page: Page, config: LayoutConfig) -> _Groups | None:
             if type(items) is tuple and valid:
                 prepared = prepare(items, tolerance, (TextFragment, BBox, TextStyle))
                 if prepared is not None:
-                    return _Groups(prepared)
+                    return _Groups(prepared, items, tolerance)
     return None
 
 
 def _infer_native(page: Page, config: LayoutConfig | None = None) -> PageLayout:
-    if (_prepare_line_page is None or layout.infer_page is not layout._PYTHON_INFER
+    bound = api.infer_page
+    if (_prepare_line_page is None or bound is not layout._PYTHON_INFER
+            or layout.infer_page is not layout._PYTHON_INFER
             or layout._infer_page is not layout._PYTHON_INFER_PAGE):
-        return layout.infer_page(page, config)
+        return bound(page, config=config)
     return layout._infer_page(page, config, _native_groups)
 
 

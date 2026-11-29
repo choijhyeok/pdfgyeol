@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from math import floor
 from statistics import median
-from typing import Any
+from typing import Any, Protocol
 
 from pdfplumber.table import cells_to_tables, edges_to_intersections, intersections_to_cells, merge_edges
 
@@ -36,6 +36,9 @@ def _center_in(box: BBox, fragment: TextFragment) -> bool:
     x = (fragment.bbox.x0 + fragment.bbox.x1) / 2
     y = (fragment.bbox.top + fragment.bbox.bottom) / 2
     return box.x0 <= x <= box.x1 and box.top <= y <= box.bottom
+
+
+_PYTHON_CENTER_IN = _center_in
 
 
 def _line_groups(fragments: Iterable[TextFragment], config: LayoutConfig) -> list[list[TextFragment]]:
@@ -71,7 +74,13 @@ def _line_groups(fragments: Iterable[TextFragment], config: LayoutConfig) -> lis
     return sorted(result, key=lambda g: (min(f.bbox.top for f in g), min(f.bbox.x0 for f in g)))
 
 
-_LineGrouper = Callable[[Iterable[TextFragment], LayoutConfig], list[list[TextFragment]]]
+class _LineGrouper(Protocol):
+    def __call__(self, fragments: Iterable[TextFragment], config: LayoutConfig) -> list[list[TextFragment]]: ...
+
+    def for_label(self, label: BBox, fragments: tuple[TextFragment, ...],
+                  config: LayoutConfig) -> list[list[TextFragment]]: ...
+
+
 _PrepareGroups = Callable[[Page, LayoutConfig], _LineGrouper | None]
 _PYTHON_LINE_GROUPS = _line_groups
 
@@ -155,7 +164,8 @@ def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
         band.sort(key=lambda b: b.x0)
         width = sum(b.x1 - b.x0 for b in band)
         label = min(band, key=lambda b: b.x1 - b.x0)
-        groups = (group_lines or _line_groups)((f for f in fragments if _center_in(label, f)), config)
+        groups = (_line_groups((f for f in fragments if _center_in(label, f)), config)
+                  if group_lines is None else group_lines.for_label(label, fragments, config))
         # Whitespace is owned later, but blank label lines are not row starts.
         groups = [group for group in groups if any(f.text.strip() for f in group)]
         heights = [f.bbox.bottom - f.bbox.top for group in groups for f in group]

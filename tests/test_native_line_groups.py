@@ -52,7 +52,7 @@ def test_duplicates_overlap_gap_equality_and_original_subset_order():
     prepared = prepare(page)
     groups = prepared.groups(subset)
     assert groups == [[0, 1, 2], [3]]
-    wrapped = _native_layout._Groups(prepared)
+    wrapped = _native_layout._Groups(prepared, tuple(page), 2)
     visited = []
 
     def once():
