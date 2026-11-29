@@ -9,6 +9,7 @@ mod glyphs;
 mod lines;
 mod text;
 mod vector;
+mod xref;
 
 const MAX_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 250_000;
@@ -545,6 +546,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ContentDispatch>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
+    module.add_function(wrap_pyfunction!(xref::classic_startxref, module)?)?;
+    module.add_function(wrap_pyfunction!(xref::classic_instance_fields, module)?)?;
+    module.add_function(wrap_pyfunction!(xref::accept_classic_xrefs, module)?)?;
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_glyphs, module)?)?;

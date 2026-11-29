@@ -3,6 +3,14 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+def classic_startxref(tail: bytes) -> int | None: ...
+
+def classic_instance_fields(instance: object) -> dict[str, Any] | None: ...
+
+def accept_classic_xrefs(
+    revisions: list[tuple[bytes, dict[int, tuple[int | None, int, int]]]],
+) -> list[tuple[int, int, int, int]] | None: ...
+
 def parse_content(
     data: bytes,
     literal: Callable[[str | bytes], Any],

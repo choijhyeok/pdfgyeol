@@ -328,6 +328,7 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
     # Hash and parse the same open file, without loading the whole file into memory.
     with Path(path).open("rb") as stream:
         digest = sha256()
+        block = b""
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
         checksum = digest.hexdigest()
@@ -340,11 +341,13 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
         project_chars = (plumber_version, miner_version) == ("0.11.11", "20260107")
         page_class = _ExtractionPage
         if project_chars:
-            from ._native_extraction import native_available
+            from ._native_extraction import handoff_classic_xrefs, native_available
 
             if native_available():
                 page_class = _NativePage
         with pdfplumber.open(stream, password=password) as pdf:
+            if project_chars and page_class is _NativePage:
+                handoff_classic_xrefs(stream, pdf, block)
             pages = []
             for source in pdf.pages:
                 if project_chars:

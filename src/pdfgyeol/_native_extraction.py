@@ -1,7 +1,11 @@
 """Optional Rust extraction for the audited pdfminer interpreter."""
 
 import logging
+import os
+import stat
 from collections.abc import Sequence
+from io import BufferedReader, FileIO
+from types import BuiltinFunctionType
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from pdfminer import settings
@@ -9,6 +13,7 @@ from pdfminer.cmapdb import IdentityCMap
 from pdfminer.layout import LTChar, LTLine
 from pdfminer.pdfcolor import PDFColorSpace
 from pdfminer.pdfdevice import PDFTextSeq
+from pdfminer.pdfdocument import PDFDocument, PDFXRef
 from pdfminer.pdfexceptions import PDFException
 from pdfminer.pdffont import PDFCIDFont, PDFFont, PDFTrueTypeFont, PDFType1Font, PDFUnicodeNotDefined
 from pdfminer.pdfinterp import PDFGraphicState, PDFPageInterpreter
@@ -16,6 +21,7 @@ from pdfminer.pdfpage import PDFPage
 from pdfminer.pdftypes import stream_value
 from pdfminer.psparser import KWD, LIT
 from pdfminer.utils import Matrix, PathSegment, Point, Rect
+from pdfplumber.pdf import PDF
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
 if TYPE_CHECKING:
@@ -83,6 +89,102 @@ else:
 
 def native_available() -> bool:
     return _parse_content is not None
+
+
+_XRefOffsets = dict[int, tuple[int | None, int, int]]
+_XRefStats = list[tuple[int, int, int, int]]
+_classic_startxref: Callable[[bytes], int | None] | None
+_classic_instance_fields: Callable[[object], dict[str, Any] | None] | None
+_accept_classic_xrefs: Callable[[list[tuple[bytes, _XRefOffsets]]], _XRefStats | None] | None
+try:
+    from ._native import accept_classic_xrefs, classic_instance_fields, classic_startxref
+except ImportError:
+    _classic_startxref = None
+    _classic_instance_fields = None
+    _accept_classic_xrefs = None
+else:
+    _classic_startxref = classic_startxref
+    _classic_instance_fields = classic_instance_fields
+    _accept_classic_xrefs = accept_classic_xrefs
+
+_XREF_READ = 512 * 1024
+
+
+def handoff_classic_xrefs(stream: BufferedReader, pdf: PDF, tail: bytes) -> _XRefStats | None:
+    """Validate physical rows after stock finishes the callback-visible load."""
+    find_start, instance_fields, accept = _classic_startxref, _classic_instance_fields, _accept_classic_xrefs
+    pread = getattr(os, "pread", None)
+    if (
+        find_start is None or instance_fields is None or accept is None
+        or type(pread) is not BuiltinFunctionType
+        or pread.__module__ != "posix" or pread.__name__ != "pread"
+        or type(stream) is not BufferedReader or type(stream.raw) is not FileIO
+        or type(pdf) is not PDF
+    ):
+        return None
+
+    fields = instance_fields(pdf)
+    doc = fields.get("doc") if fields is not None else None
+    if type(doc) is not PDFDocument:
+        return None
+    fields = instance_fields(doc)
+    if fields is None:
+        return None
+    xrefs = fields.get("xrefs")
+    if (
+        type(xrefs) is not list or not 0 < len(xrefs) <= 16
+        or fields.get("encryption") is not None or fields.get("decipher") is not None
+        or any(type(xref) is not PDFXRef for xref in xrefs)
+    ):
+        return None
+    start = find_start(tail)
+    if start is None:
+        return None
+    slices = []
+    for xref in xrefs:
+        xref_fields = instance_fields(xref)
+        if xref_fields is None:
+            return None
+        trailer, offsets = xref_fields.get("trailer"), xref_fields.get("offsets")
+        if (
+            type(trailer) is not dict or len(trailer) > 64
+            or any(type(key) is not str for key in trailer)
+            or "Encrypt" in trailer or "XRefStm" in trailer
+            or type(offsets) is not dict or len(offsets) > 32_768
+            or type(start) is not int or start <= 0
+        ):
+            return None
+        slices.append((start, offsets))
+        prev = trailer.get("Prev")
+        if "Prev" in trailer and (type(prev) is not int or not 0 < prev < start):
+            return None
+        start = prev
+    if start is not None or len(slices) != len(xrefs):
+        return None
+
+    # Positional reads leave both the FileIO and the parser buffers alone.
+    # Only the stock-approved classic revision chain can reach the commit.
+    revisions: list[tuple[bytes, _XRefOffsets]] = []
+    budget = 2 * _XREF_READ
+    try:
+        fd = stream.fileno()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        end = info.st_size
+        for offset, offsets in slices:
+            size = min(end - offset, _XREF_READ, budget)
+            if size <= 0:
+                return None
+            data = pread(fd, size, offset)
+            if len(data) != size:
+                return None
+            revisions.append((data, offsets))
+            budget -= size
+            end = offset
+    except (OSError, ValueError):
+        return None
+    return accept(revisions)
 
 
 _LOGGERS = (logging.getLogger("pdfminer.pdfinterp"), logging.getLogger("pdfminer.psparser"))
