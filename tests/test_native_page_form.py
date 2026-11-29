@@ -14,7 +14,7 @@ from pdfminer.psparser import LIT
 from pdfminer.utils import MATRIX_IDENTITY
 from pdfplumber.utils.exceptions import PdfminerException
 
-from pdfgyeol import _page_form, _resolver, parse_pdf
+from pdfgyeol import _graphics, _page_form, _resolver, parse_pdf
 from pdfgyeol._native_extraction import NativeInterpreter, NativePageAggregator
 from pdfgyeol.extraction import _NativePage, _layout_leaves
 from test_extraction import write_pdf
@@ -235,7 +235,8 @@ def test_hybrid_uses_existing_tree_and_form_pipeline(tmp_path, monkeypatch):
     assert _page_form._parse_page_form(path) == expected
 
 
-def test_form_matrix_marked_content_and_vertical_font_scope(tmp_path):
+@pytest.mark.parametrize("graphics", [False, True])
+def test_form_matrix_marked_content_and_vertical_font_scope(tmp_path, graphics):
     path = tmp_path / "vertical-form.pdf"
     write_pdf(path, [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -254,7 +255,9 @@ def test_form_matrix_marked_content_and_vertical_font_scope(tmp_path):
         b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestVertical "
         b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
     ])
-    assert _page_form._parse_page_form(path) == _resolver._parse_resolved(path)
+    parse = _graphics._parse_graphics if graphics else _page_form._parse_page_form
+    open_pdf = _graphics._open_graphics if graphics else _page_form._open_page_form
+    assert parse(path) == _resolver._parse_resolved(path)
 
     def chars(page):
         return [(char.get_text(), char.fontname, char.mcid, char.tag, char.matrix, char.adv)
@@ -262,7 +265,7 @@ def test_form_matrix_marked_content_and_vertical_font_scope(tmp_path):
 
     with path.open("rb") as old, path.open("rb") as new:
         with _resolver._open_resolver(old, password=None) as checkpoint:
-            with _page_form._open_page_form(new, password=None) as experiment:
+            with open_pdf(new, password=None) as experiment:
                 prior = checkpoint.pages[0]
                 projected = _NativePage(checkpoint, prior.page_obj, prior.page_number, prior.initial_doctop)
                 before, after = chars(projected), chars(experiment.pages[0])

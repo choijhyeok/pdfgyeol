@@ -153,18 +153,16 @@ class NativeInterpreter(PDFPageInterpreter):
             method, arity = operator
             live_name = live_ops.get(name) if live_ops is not None and name is not None else None
             if not self.argstack and len(operands) == arity:
-                if live_name is None:
-                    method(self, *operands)
-                else:
-                    getattr(self, live_name)(*operands)
+                args = operands
+            else:
+                self.argstack.extend(operands)
+                args = self.pop(arity)
+            if len(args) != arity:
                 continue
-            self.argstack.extend(operands)
-            args = self.pop(arity)
-            if len(args) == arity:
-                if live_name is None:
-                    method(self, *args)
-                else:
-                    getattr(self, live_name)(*args)
+            if live_name is None:
+                method(self, *args)
+            else:
+                getattr(self, live_name)(*args)
 
 
 class NativePageAggregator(PDFPageAggregatorWithMarkedContent):

@@ -432,18 +432,22 @@ pub(crate) fn register_resources(
             get_procset.call1((upstream.call_method1(intern!(py, "list_value"), (value,))?,))?;
         } else if key.eq(intern!(py, "XObject"))? {
             let map = upstream.call_method1(intern!(py, "dict_value"), (value,))?;
-            let target = interp.getattr(intern!(py, "xobjmap"))?;
-            if let (Ok(source), Ok(target)) =
-                (map.cast_exact::<PyDict>(), target.cast_exact::<PyDict>())
-            {
-                if target.is_empty()
-                    && source
-                        .iter()
-                        .all(|(key, _)| key.is_exact_instance_of::<PyString>())
-                {
-                    target.update(source.as_mapping())?;
-                    bulk_xobjects += source.len();
+            if let Ok(source) = map.cast_exact::<PyDict>() {
+                if source.is_empty() {
                     continue;
+                }
+                if source
+                    .iter()
+                    .all(|(key, _)| key.is_exact_instance_of::<PyString>())
+                {
+                    let target = interp.getattr(intern!(py, "xobjmap"))?;
+                    if let Ok(target) = target.cast_exact::<PyDict>() {
+                        if target.is_empty() {
+                            target.update(source.as_mapping())?;
+                            bulk_xobjects += source.len();
+                            continue;
+                        }
+                    }
                 }
             }
             for entry in map.call_method0(intern!(py, "items"))?.try_iter()? {
