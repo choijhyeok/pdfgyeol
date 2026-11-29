@@ -1,8 +1,18 @@
-"""Opt-in ownership of binary xref lookup and compressed object members."""
+"""Private resolver experiment for differential tests and measurement.
+
+The experiment owns binary position queries and selected member decoding.
+Class-level get_pos, PDFStreamParser and pdfplumber.open hooks may not run,
+reference-factory calls can differ, and parsing errors in unused members
+may occur later. Importing this module is also visible to a cold audit
+observer. Public extraction uses the existing parser and its live hooks.
+"""
+
+from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
 from io import BufferedReader
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import pdfplumber
@@ -17,6 +27,10 @@ from pdfplumber.pdf import PDF
 from pdfplumber.utils.exceptions import PdfminerException
 
 if TYPE_CHECKING:
+    from .api import ParsedDocument
+    from .decision import DecisionConfig, DecisionProvider
+    from .layout_models import LayoutConfig
+    from .models import Document
     from ._native import BinaryXRef, ObjectStream
 
 _index_xref: Callable[
@@ -247,3 +261,21 @@ def open_container(stream: BufferedReader, *, password: str | None) -> PDF:
     ):
         return pdfplumber.open(stream, password=password)
     return _ContainerPDF(stream)
+
+
+def _extract_owned(path: str | Path, *, password: str | None = None) -> Document:
+    from .extraction import _extract_pdf
+
+    return _extract_pdf(path, password=password, opener=open_container)
+
+
+def _parse_owned(
+    path: str | Path, *, password: str | None = None, layout_config: LayoutConfig | None = None,
+    decision_config: DecisionConfig | None = None, provider: DecisionProvider | None = None,
+    insurance: bool = False,
+) -> ParsedDocument:
+    from .api import _parse_pdf
+
+    return _parse_pdf(path, password=password, layout_config=layout_config,
+                      decision_config=decision_config, provider=provider, insurance=insurance,
+                      extractor=_extract_owned)

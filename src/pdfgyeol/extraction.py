@@ -3,8 +3,9 @@
 from collections.abc import Iterator, Sequence
 from hashlib import sha256
 from importlib.metadata import version
+from io import BufferedReader
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from unicodedata import normalize
 
 import pdfplumber
@@ -12,6 +13,7 @@ from pdfminer import settings
 from pdfminer.layout import LTChar, LTContainer, LTItem, LTLine, LTPage
 from pdfminer.utils import Point
 from pdfplumber.page import Page as PDFPage
+from pdfplumber.pdf import PDF
 
 from .models import (
     BBox, Color, Document, ImageEvidence, Page, PageKind, PathSegment, PatternColor,
@@ -318,19 +320,24 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
     )
 
 
-def extract_pdf(
-    path: str | Path, *, password: str | None = None, native_container: bool = False,
-) -> Document:
+class _PDFOpener(Protocol):
+    def __call__(self, stream: BufferedReader, *, password: str | None) -> PDF: ...
+
+
+def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
     """Read all pages; propagate I/O/password/parser errors rather than invent blank pages.
 
     IDs use file SHA-256 + schema namespace + page/type/source index. Native char
     order and original text are retained, without sorting, filtering, deduplication,
     word extraction or Unicode normalization. This order is NOT reading order.
 
-    `native_container` opts into the experimental local-file container for
-    binary xref lookup and compressed members on audited dependency versions.
-    Use the default when installing custom binary lookup or member parsers.
     """
+    return _extract_pdf(path, password=password)
+
+
+def _extract_pdf(
+    path: str | Path, *, password: str | None, opener: _PDFOpener | None = None,
+) -> Document:
     # Hash and parse the same open file, without loading the whole file into memory.
     with Path(path).open("rb") as stream:
         digest = sha256()
@@ -350,13 +357,8 @@ def extract_pdf(
 
             if native_available():
                 page_class = _NativePage
-        if native_container and project_chars:
-            from ._container import open_container
-
-            pdf = open_container(stream, password=password)
-        else:
-            pdf = pdfplumber.open(stream, password=password)
-        with pdf:
+        open_pdf = opener if opener is not None and project_chars else pdfplumber.open
+        with open_pdf(stream, password=password) as pdf:
             pages = []
             for source in pdf.pages:
                 if project_chars:

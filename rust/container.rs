@@ -114,6 +114,9 @@ pub(crate) fn index_object_stream(
         || bytes.len() > MAX_XREF_BYTES
         || first >= bytes.len()
         || first > MAX_MEMBER_BYTES
+        // pdfminer can retain a NUL in a name. Leave the entire decoded
+        // stream on that parser before creating a native member plan.
+        || bytes.contains(&0)
     {
         return None;
     }

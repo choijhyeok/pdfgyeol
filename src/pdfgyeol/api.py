@@ -14,7 +14,7 @@ from .extraction import extract_pdf
 from .insurance import InsuranceAnnotations, annotate_insurance
 from .layout import infer_page
 from .layout_models import LayoutConfig, PageLayout, TextLine, _ordered_line_ids
-from .models import Page, TextFragment
+from .models import Document, Page, TextFragment
 
 PARSE_SCHEMA_VERSION = "pdfgyeol.parse/1"
 
@@ -175,8 +175,7 @@ def parse_pdf(path: str | Path, *, password: str | None = None,
               layout_config: LayoutConfig | None = None,
               decision_config: DecisionConfig | None = None,
               provider: DecisionProvider | None = None,
-              insurance: bool = False,
-              native_container: bool = False) -> ParsedDocument:
+              insurance: bool = False) -> ParsedDocument:
     """Parse a local PDF and optionally annotate Korean insurance sections.
 
     Set pdfgyeol.host or pass DecisionConfig(enabled=True) to enable Decision.
@@ -184,8 +183,18 @@ def parse_pdf(path: str | Path, *, password: str | None = None,
     skips Decision. Invalid module host settings raise before scoring starts.
     Insurance annotation runs locally after the final reading order is resolved.
     I/O/password/parser errors propagate; no output files or directories created.
-    `native_container` selects the experimental container used by extract_pdf.
     """
+    return _parse_pdf(path, password=password, layout_config=layout_config,
+                      decision_config=decision_config, provider=provider, insurance=insurance)
+
+
+def _parse_pdf(
+    path: str | Path, *, password: str | None = None,
+    layout_config: LayoutConfig | None = None,
+    decision_config: DecisionConfig | None = None,
+    provider: DecisionProvider | None = None, insurance: bool = False,
+    extractor: Callable[..., Document] | None = None,
+) -> ParsedDocument:
     if decision_config is None or decision_config.enabled:
         import pdfgyeol
 
@@ -197,10 +206,7 @@ def parse_pdf(path: str | Path, *, password: str | None = None,
                     host, endpoint=pdfgyeol.endpoint, apikey=pdfgyeol.apikey, model=pdfgyeol.model,
                 )
     config = decision_config or DecisionConfig()
-    if native_container:
-        document = extract_pdf(path, password=password, native_container=True)
-    else:
-        document = extract_pdf(path, password=password)
+    document = (extract_pdf if extractor is None else extractor)(path, password=password)
     pages = []
     for page in document.pages:
         layout = infer_page(page, config=layout_config)

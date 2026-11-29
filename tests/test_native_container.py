@@ -12,6 +12,7 @@ from pdfminer.pdfexceptions import PDFKeyError
 from pdfminer.pdfparser import PDFStreamParser
 from pdfminer.pdftypes import PDFObjRef, PDFStream
 from pdfminer.psparser import KWD, LIT
+from pdfplumber.utils.exceptions import PdfminerException
 
 from pdfgyeol import _container, extract_pdf, parse_pdf
 
@@ -22,7 +23,7 @@ def _stream(attrs, data):
     return b"<< /Length %d %s >>\nstream\n%s\nendstream" % (len(data), attrs, data)
 
 
-def make_pdf(path, revision=None):
+def make_pdf(path, revision=None, name_separator=b" "):
     doc = bytearray(b"%PDF-1.5\n")
 
     def append(objid, gen, value):
@@ -37,7 +38,7 @@ def make_pdf(path, revision=None):
             (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]"
              b" /Resources << /Font << /F1 4 2 R >> >> /Contents 9 0 R >>"),
             (6, b"<< /Value (garden" + bytes([92, 13, 10]) +
-             b"\\040bed) /Link 7 0 R /Alias 7 0 R /Null null >>"),
+             b"\\040bed) /Name /Plant" + name_separator + b"/Link 7 0 R /Alias 7 0 R /Null null >>"),
             (7, b"<< /Fields [42 true false -0.0 <4142F> /Named] >>"),
             (8, b"<< /#4Cabel (gardenplot) >>"),
         ]
@@ -91,7 +92,7 @@ def test_differential_extraction_resolution_and_cache(tmp_path, revision):
     path = tmp_path / "garden.pdf"
     make_pdf(path, revision)
     original = parse_pdf(path).to_json(indent=None)
-    assert parse_pdf(path, native_container=True).to_json(indent=None) == original
+    assert _container._parse_owned(path).to_json(indent=None) == original
     assert ("First" if revision is None else "Spring") in parse_pdf(path).text
 
     def snapshot(pdf):
@@ -263,11 +264,12 @@ def test_audit_and_file_callbacks_match_with_native_lookup(tmp_path):
     subprocess.run([sys.executable, "-c", """
 import sys
 from pdfgyeol import extract_pdf
+from pdfgyeol._container import _extract_owned
 from pdfminer.pdfdocument import PDFXRefStream
 
 path = sys.argv[1]
 extract_pdf(path)
-extract_pdf(path, native_container=True)
+_extract_owned(path)
 
 events = []
 active = False
@@ -293,7 +295,7 @@ def run(owned):
     global active
     active = True
     try:
-        result = extract_pdf(path, native_container=owned)
+        result = (_extract_owned if owned else extract_pdf)(path)
     finally:
         active = False
     record = result, events[:], file_calls[:]
@@ -305,3 +307,59 @@ base, owned = run(False), run(True)
 assert base == owned
 assert "open" in owned[1] and not owned[2]
 """, str(path)], check=True)
+
+
+def test_nul_name_uses_single_stock_parse_of_decoded_object_stream(tmp_path, monkeypatch):
+    path = tmp_path / "garden.pdf"
+    make_pdf(path, name_separator=b"\0")
+    with path.open("rb") as fp, pdfplumber.open(fp) as stock:
+        assert stock.doc.getobj(6)["Name"].name == "Plant\0"
+    data_calls = []
+    parse_calls = []
+    get_data = PDFStream.get_data
+    parser_factory = pdfdocument.PDFStreamParser
+
+    def track_data(stream):
+        data = get_data(stream)
+        if stream.objid == 5:
+            data_calls.append(data)
+        return data
+
+    def track_parser(data):
+        parse_calls.append(data)
+        return parser_factory(data)
+
+    monkeypatch.setattr(PDFStream, "get_data", track_data)
+    monkeypatch.setattr(pdfdocument, "PDFStreamParser", track_parser)
+    with path.open("rb") as fp, _container.open_container(fp, password=None) as owned:
+        doc = owned.doc
+        assert isinstance(doc.xrefs[0], _container._NativeXRef)
+        item = doc.getobj(6)
+        assert item["Name"].name == "Plant\0"
+        assert item["Link"].resolve() is doc.getobj(7) and doc.getobj(6) is item
+        assert not doc._member_plans and 5 in doc._parsed_objs
+        assert len(data_calls) == len(parse_calls) == 1 and parse_calls[0] is data_calls[0]
+
+
+def test_public_calls_preserve_open_and_lookup_error(tmp_path, monkeypatch):
+    path = tmp_path / "garden.pdf"
+    make_pdf(path, "incremental")
+    seen = []
+    original_open = pdfplumber.open
+    preview = RuntimeError("stop at xref preview")
+
+    def track_open(*args, **kwargs):
+        seen.append("open")
+        return original_open(*args, **kwargs)
+
+    def reject_position(*args):
+        seen.append("position")
+        raise preview
+
+    monkeypatch.setattr(pdfplumber, "open", track_open)
+    monkeypatch.setattr(PDFXRefStream, "get_pos", reject_position)
+    for entry in (extract_pdf, parse_pdf):
+        with pytest.raises(PdfminerException) as error:
+            entry(path)
+        assert error.value.args[0] is preview
+    assert seen == ["open", "position", "open", "position"]
