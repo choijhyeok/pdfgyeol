@@ -23,8 +23,7 @@ from pdfminer.pdfpage import LITERAL_PAGE, LITERAL_PAGES, PDFPage
 from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import PDFObjRef, PDFStream, dict_value, list_value, stream_value
 from pdfminer.psparser import literal_name
-from pdfminer.utils import MATRIX_IDENTITY, Matrix
-from pdfminer.utils import mult_matrix
+from pdfminer.utils import MATRIX_IDENTITY, Matrix, mult_matrix
 from pdfplumber.pdf import PDF
 from pdfplumber.page import Page
 from pdfplumber.utils.exceptions import PdfminerException
@@ -157,6 +156,7 @@ class _PageTreePDF(_ContainerPDF):
         if (
             start is None or not isinstance(doc, _PageDocument) or not doc._owns_pages
             or doc.encryption is not None or settings.STRICT or _PAGE_LOG.isEnabledFor(logging.DEBUG)
+            or type(PDFPage.INHERITABLE_ATTRS) is not set
             or type(doc.catalog) is not dict or type(doc.catalog.get("Pages")) not in (PDFObjRef, int)
         ):
             return super().pages

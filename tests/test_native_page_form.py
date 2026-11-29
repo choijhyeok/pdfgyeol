@@ -5,6 +5,7 @@ import sys
 from collections import Counter
 
 import pytest
+from pdfminer.layout import LTChar
 from pdfminer.pdfdocument import PDFXRef
 from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.pdfpage import PDFPage
@@ -13,6 +14,7 @@ from pdfminer.psparser import LIT
 from pdfplumber.utils.exceptions import PdfminerException
 
 from pdfgyeol import _page_form, _resolver, parse_pdf
+from pdfgyeol.extraction import _NativePage, _layout_leaves
 from test_extraction import write_pdf
 from test_native_container import _stream, make_pdf
 from test_native_resolver import make_resource_pdf
@@ -140,6 +142,19 @@ def test_classic_lookup_error_is_propagated_without_replay(tmp_path, monkeypatch
     assert error.value.args[0] is stop and calls == [3]
 
 
+def test_custom_inheritance_collection_keeps_stock_walk(tmp_path, monkeypatch):
+    path = tmp_path / "garden.pdf"
+    make_nested_pages(path)
+    monkeypatch.setattr(PDFPage, "INHERITABLE_ATTRS", tuple(PDFPage.INHERITABLE_ATTRS))
+    expected = _resolver._parse_resolved(path)
+
+    def unexpected(*args):
+        pytest.fail("native page tree entered a custom inheritance collection")
+
+    monkeypatch.setattr(_page_form, "_new_tree", unexpected)
+    assert _page_form._parse_page_form(path) == expected
+
+
 def test_hybrid_uses_existing_tree_and_form_pipeline(tmp_path, monkeypatch):
     path = tmp_path / "garden.pdf"
     make_pdf(path, "hybrid")
@@ -151,6 +166,43 @@ def test_hybrid_uses_existing_tree_and_form_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(_page_form, "_new_tree", unexpected)
     monkeypatch.setattr(_page_form, "_execute_xobject", unexpected)
     assert _page_form._parse_page_form(path) == expected
+
+
+def test_form_matrix_marked_content_and_vertical_font_scope(tmp_path):
+    path = tmp_path / "vertical-form.pdf"
+    write_pdf(path, [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 220 240] "
+        b"/Resources << /Font << /Same 4 0 R >> /XObject << /Part 6 0 R >> >> >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        _stream(b"", b"BT /Same 11 Tf 10 200 Td (Head) Tj ET "
+                      b"q 1 0 0 1 30 25 cm /Part Do Q "
+                      b"BT /Same 9 Tf 10 40 Td (Tail) Tj ET"),
+        _stream(b"/Type /XObject /Subtype /Form /BBox [0 0 150 160] "
+                b"/Matrix [1 0.125 -0.25 1 4 5] /Resources << /Font << /Same 7 0 R >> >>",
+                b"/Span << /MCID 7 >> BDC BT /Same 9 Tf 50 130 Td <00410042> Tj ET EMC"),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /TestVertical /Encoding /Identity-V "
+        b"/DescendantFonts [8 0 R] /ToUnicode /Identity-V >>",
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestVertical "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
+    ])
+    assert _page_form._parse_page_form(path) == _resolver._parse_resolved(path)
+
+    def chars(page):
+        return [(char.get_text(), char.fontname, char.mcid, char.tag, char.matrix, char.adv)
+                for char in _layout_leaves([page.layout]) if isinstance(char, LTChar)]
+
+    with path.open("rb") as old, path.open("rb") as new:
+        with _resolver._open_resolver(old, password=None) as checkpoint:
+            with _page_form._open_page_form(new, password=None) as experiment:
+                prior = checkpoint.pages[0]
+                projected = _NativePage(checkpoint, prior.page_obj, prior.page_number, prior.initial_doctop)
+                before, after = chars(projected), chars(experiment.pages[0])
+                assert before == after
+                assert "".join(char[0] for char in after) == "HeadABTail"
+                assert [char[2:4] for char in after[4:6]] == [(7, "Span"), (7, "Span")]
+                assert all(char[1] == "Helvetica" for char in after[:4] + after[6:])
 
 
 def test_passive_audit_no_extra_file_hooks_on_classic(tmp_path):
