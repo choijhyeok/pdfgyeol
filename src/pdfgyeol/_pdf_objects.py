@@ -301,7 +301,9 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
             or type(parser) is not PDFParser or type(stream) is not io.BufferedReader
             or type(stream.raw) is not io.FileIO or parser.fp is not stream
             or parser.fallback or not doc.xrefs
-            or any(type(xref) not in (PDFXRef, PDFXRefStream) for xref in doc.xrefs)):
+            or any(type(xref) not in (PDFXRef, PDFXRefStream)
+                   or type(trailer := vars(xref).get("trailer")) is not dict
+                   or "Encrypt" in trailer for xref in doc.xrefs)):
         return
     if not _IO_OVERRIDES.isdisjoint(vars(stream)) or not _IO_OVERRIDES.isdisjoint(vars(stream.raw)):
         return
