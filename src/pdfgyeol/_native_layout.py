@@ -42,7 +42,7 @@ def _eligible(page: Page, config: LayoutConfig) -> bool:
     # Exact member descriptors allow checking them without running accessors.
     return (
         type(page) is Page and type(config) is LayoutConfig
-        and not hasattr(LayoutConfig, "__bool__") and not hasattr(LayoutConfig, "__len__")
+        and layout.LayoutConfig is LayoutConfig
         and _plain_slots(Page, "fragments")
         and _plain_slots(LayoutConfig, "line_tolerance", "ruling_tolerance", "minimum_column_lines",
                          "max_table_edges", "max_intersections")
@@ -76,29 +76,33 @@ class _Groups:
         return [[items[index] for index in group] for group in indices]
 
 
-def _infer_native(page: Page, config: LayoutConfig | None = None) -> PageLayout:
+def _native_groups(page: Page, config: LayoutConfig) -> _Groups | None:
     prepare = _prepare_line_page
-    if prepare is None:
-        return layout.infer_page(page, config)
-    candidate = LayoutConfig() if config is None else config
-    if _eligible(page, candidate):
+    if prepare is not None and _eligible(page, config):
         try:
-            items, tolerance = page.fragments, candidate.line_tolerance
+            items, tolerance = page.fragments, config.line_tolerance
+            valid = (
+                type(config.ruling_tolerance) in (int, float)
+                and type(config.minimum_column_lines) is int
+                and type(config.max_table_edges) is int
+                and type(config.max_intersections) is int
+            )
         except AttributeError:
             # Let the stock path raise an uninitialized slot in its own order.
             pass
         else:
-            valid = (
-                type(candidate.ruling_tolerance) in (int, float)
-                and type(candidate.minimum_column_lines) is int
-                and type(candidate.max_table_edges) is int
-                and type(candidate.max_intersections) is int
-            )
             if type(items) is tuple and valid:
                 prepared = prepare(items, tolerance, (TextFragment, BBox, TextStyle))
                 if prepared is not None:
-                    return layout._infer_page(page, candidate, _Groups(prepared))
-    return layout.infer_page(page, config)
+                    return _Groups(prepared)
+    return None
+
+
+def _infer_native(page: Page, config: LayoutConfig | None = None) -> PageLayout:
+    if (_prepare_line_page is None or layout.infer_page is not layout._PYTHON_INFER
+            or layout._infer_page is not layout._PYTHON_INFER_PAGE):
+        return layout.infer_page(page, config)
+    return layout._infer_page(page, config, _native_groups)
 
 
 def _parse_line_groups(

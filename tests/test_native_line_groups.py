@@ -105,6 +105,27 @@ def test_invalid_native_numbers_do_not_consume_a_custom_config():
     assert calls == expected[1]
 
 
+def test_mixed_invalid_settings_keep_stock_validation_order():
+    page = Page("page", 1, 100, 100, 0, BBox(0, 0, 100, 100), PageKind.TEXT, (), (), ())
+    config = LayoutConfig(line_tolerance=-1)
+    object.__delattr__(config, "ruling_tolerance")
+    with pytest.raises(ValueError, match="Layout tolerances"):
+        _native_layout._infer_native(page, config)
+
+
+def test_default_config_factory_uses_current_python_binding(monkeypatch):
+    page = Page("page", 1, 100, 100, 0, BBox(0, 0, 100, 100), PageKind.TEXT, (), (), ())
+    error = RuntimeError("current layout config")
+
+    def reject():
+        raise error
+
+    monkeypatch.setattr(layout, "LayoutConfig", reject)
+    with pytest.raises(RuntimeError) as caught:
+        _native_layout._infer_native(page)
+    assert caught.value is error
+
+
 def test_existing_table_subsets_use_the_same_prepared_page(tmp_path, monkeypatch):
     from reportlab.pdfgen.canvas import Canvas
 

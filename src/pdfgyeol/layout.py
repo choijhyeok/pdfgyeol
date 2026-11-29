@@ -71,6 +71,7 @@ def _line_groups(fragments: Iterable[TextFragment], config: LayoutConfig) -> lis
 
 
 _LineGrouper = Callable[[Iterable[TextFragment], LayoutConfig], list[list[TextFragment]]]
+_PrepareGroups = Callable[[Page, LayoutConfig], _LineGrouper | None]
 _PYTHON_LINE_GROUPS = _line_groups
 
 
@@ -521,11 +522,12 @@ _PYTHON_SPLIT_ROWS = _split_unruled_rows
 
 
 def _infer_page(
-    page: Page, config: LayoutConfig | None, group_lines: _LineGrouper | None = None,
+    page: Page, config: LayoutConfig | None, prepare_groups: _PrepareGroups | None = None,
 ) -> PageLayout:
     config = config or LayoutConfig()
     if config.line_tolerance <= 0 or config.ruling_tolerance <= 0 or config.minimum_column_lines < 1:
         raise ValueError("Layout tolerances and minimum column support must be positive")
+    group_lines = prepare_groups(page, config) if prepare_groups is not None else None
     builder = _Builder(page, config) if group_lines is None else _Builder(page, config, group_lines)
     reading_order = builder.content(None, page.id)
     result = PageLayout(page.id, tuple(builder.lines), tuple(builder.regions), tuple(builder.tables),
@@ -537,6 +539,10 @@ def _infer_page(
     if Counter(actual) != Counter(expected):
         raise RuntimeError("Layout ownership lost or duplicated source fragments")
     return result
+
+
+_PYTHON_INFER = infer_page
+_PYTHON_INFER_PAGE = _infer_page
 
 
 def iter_layout(pages: Iterable[Page], config: LayoutConfig | None = None) -> Iterator[PageLayout]:
