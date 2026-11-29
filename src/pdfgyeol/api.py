@@ -194,6 +194,7 @@ def _parse_pdf(
     decision_config: DecisionConfig | None = None,
     provider: DecisionProvider | None = None, insurance: bool = False,
     extractor: Callable[..., Document] | None = None,
+    layout_infer: Callable[..., PageLayout] | None = None,
 ) -> ParsedDocument:
     if decision_config is None or decision_config.enabled:
         import pdfgyeol
@@ -209,7 +210,7 @@ def _parse_pdf(
     document = (extract_pdf if extractor is None else extractor)(path, password=password)
     pages = []
     for page in document.pages:
-        layout = infer_page(page, config=layout_config)
+        layout = (infer_page if layout_infer is None else layout_infer)(page, config=layout_config)
         decisions: tuple[DecisionRecord, ...] = ()
         if config.enabled:
             result = resolve_page(page, layout, config=config, provider=provider)

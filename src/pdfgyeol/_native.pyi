@@ -3,6 +3,17 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+class LinePage:
+    def groups(self, subset: list[TextFragment] | tuple[TextFragment, ...]) -> list[list[int]] | None: ...
+    def profile_groups(
+        self, subset: list[TextFragment] | tuple[TextFragment, ...], clock: Callable[[], int],
+    ) -> tuple[list[list[int]], int, int] | None: ...
+
+def prepare_line_page(
+    fragments: tuple[TextFragment, ...], tolerance: float,
+    types: tuple[type[TextFragment], type[BBox], type[TextStyle]],
+) -> LinePage | None: ...
+
 class PageTree:
     def __init__(self, root: object, catalog: dict[str, Any], page_class: type,
                  branch_type: object, leaf_type: object) -> None: ...

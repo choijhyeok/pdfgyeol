@@ -1,0 +1,143 @@
+"""Native line choices preserve the stable Python grouping and original records."""
+
+from dataclasses import replace
+
+import pytest
+
+from pdfgyeol import _native_layout, _page_form, layout
+from pdfgyeol.layout_models import LayoutConfig
+from pdfgyeol.models import BBox, Page, PageKind, TextFragment, TextStyle
+
+native = pytest.importorskip("pdfgyeol._native")
+
+
+def text(name, index, x0, top, x1, bottom, *, upright=True, size=3):
+    return TextFragment(name, "page", 1, index, name, BBox(x0, top, x1, bottom),
+                        TextStyle("Helvetica", size, upright, None, None), (1, 0, 0, 1, 0, 0), 0)
+
+
+def prepare(items):
+    return native.prepare_line_page(tuple(items), 2, (TextFragment, BBox, TextStyle))
+
+
+def test_bucket_visit_order_negative_floor_and_inclusive_center():
+    # Both anchors have the same baseline. The lower bucket wins even
+    # though that anchor formed its group after the first.
+    earlier = text("early", 0, 0, -10, 1, -2)
+    lower = text("lower", 1, 1, -10, 2, -10)
+    space = text(" ", 2, 2, -10, 3, -6)
+    tilted = text("tilted", 3, 3, -10, 4, -6, upright=False)
+    items = [earlier, lower, space, tilted]
+    kernel = prepare(items)
+    groups = kernel.groups(items)
+    assert groups == [[0], [1, 2], [3]]
+    assert [[items[i] for i in group] for group in groups] == layout._line_groups(items, LayoutConfig())
+
+    # A center just below zero must have a negative bucket, with -1
+    # visited before the positive neighbor for this tied baseline.
+    upper = text("upper", 0, 0, -4, 1, 7)
+    lower = text("lower", 1, 1, -4, 2, 1)
+    middle = text("middle", 2, 2, -4, 3, 3.5)
+    items = [upper, lower, middle]
+    assert prepare(items).groups(items) == [[0], [1, 2]]
+
+
+def test_duplicates_overlap_gap_equality_and_original_subset_order():
+    outer = text("outer", 0, -0.0, 20, 40, 22)
+    duplicate = text("duplicate", 0, 0.0, 20, 2, 22)
+    equality = text("equal gap", 2, 48, 20, 50, 22)
+    separated = text("over gap", 2, 58.01, 20, 60, 22)
+    page = [outer, duplicate, equality, separated]
+    subset = [duplicate, outer, equality, separated]
+    prepared = prepare(page)
+    groups = prepared.groups(subset)
+    assert groups == [[0, 1, 2], [3]]
+    wrapped = _native_layout._Groups(prepared)
+    visited = []
+
+    def once():
+        for fragment in subset:
+            visited.append(fragment.id)
+            yield fragment
+
+    projected = wrapped(once(), LayoutConfig())
+    assert visited == [f.id for f in subset]
+    assert projected[0][0] is duplicate and projected[0][1] is outer
+    assert projected == layout._line_groups(subset, LayoutConfig())
+
+
+def test_custom_bbox_accessor_uses_stock_once():
+    reads = []
+
+    class Observed(BBox):
+        def __getattribute__(self, name):
+            if name == "top":
+                reads.append(name)
+            return super().__getattribute__(name)
+
+    fragment = text("A", 0, 10, 20, 11, 22)
+    page = Page("page", 1, 100, 100, 0, BBox(0, 0, 100, 100), PageKind.TEXT,
+                (replace(fragment, bbox=Observed(10, 20, 11, 22)),), (), ())
+    before = layout.infer_page(page), tuple(reads)
+    reads.clear()
+    assert _native_layout._infer_native(page) == before[0]
+    assert tuple(reads) == before[1]
+
+
+def test_invalid_native_numbers_do_not_consume_a_custom_config():
+    fragment = text("A", 0, 10, 20, 11, 22, size=float("inf"))
+    assert prepare([fragment]) is None
+    assert native.prepare_line_page((fragment,), 0, (TextFragment, BBox, TextStyle)) is None
+    page = Page("page", 1, 100, 100, 0, BBox(0, 0, 100, 100), PageKind.TEXT,
+                (text("A", 0, 10, 20, 11, 22),), (), ())
+    calls = []
+
+    class Observed(LayoutConfig):
+        def __getattribute__(self, name):
+            if name == "line_tolerance":
+                calls.append(name)
+            return super().__getattribute__(name)
+
+    config = Observed()
+    expected = layout.infer_page(page, config), calls[:]
+    calls.clear()
+    assert _native_layout._infer_native(page, config) == expected[0]
+    assert calls == expected[1]
+
+
+def test_existing_table_subsets_use_the_same_prepared_page(tmp_path, monkeypatch):
+    from reportlab.pdfgen.canvas import Canvas
+
+    path = tmp_path / "layout.pdf"
+    canvas = Canvas(str(path), pagesize=(200, 240), invariant=1)
+    for x in (20, 65, 180):
+        canvas.line(x, 40, x, 160)
+    for y in (40, 80, 120, 160):
+        canvas.line(20, y, 180, y)
+    for i, y in enumerate((130, 90, 50)):
+        canvas.drawString(25, y, f"A{i}")
+        canvas.drawString(72, y, f"Value {i}")
+    canvas.save()
+    prior = _page_form._parse_page_form(path)
+    calls, prepared = [], []
+    original, groups = _native_layout._prepare_line_page, native.LinePage.groups
+
+    def record_prepare(*args):
+        result = original(*args)
+        prepared.append(result)
+        return result
+
+    def record_groups(plan, items):
+        result = groups(plan, items)
+        calls.append((plan, tuple(items), result))
+        return result
+
+    monkeypatch.setattr(_native_layout, "_prepare_line_page", record_prepare)
+    monkeypatch.setattr(native.LinePage, "groups", record_groups)
+    actual = _native_layout._parse_line_groups(path)
+    assert actual == prior and actual.pages[0].layout.tables
+    assert len(prepared) == 1 and len(calls) > 1
+    for plan, items, indices in calls:
+        assert plan is prepared[0]
+        got = [[items[i] for i in group] for group in indices]
+        assert got == layout._line_groups(items, LayoutConfig())
