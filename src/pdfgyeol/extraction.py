@@ -177,7 +177,7 @@ class _NativePage(_ExtractionPage):
                     flush()
                 records = item.assemble(page_id, self.page_number, len(fragments), geometry, constructors)
                 if records is None:
-                    for char in item.materialize(LTChar):
+                    for char in _restore_glyphs(item):
                         project(self.process_object(char))
                 else:
                     fragments.extend(records)
@@ -288,6 +288,19 @@ def _layout_leaves(items: Sequence[LTItem]) -> Iterator[LTItem]:
             yield from _layout_leaves(item._objs)
         else:
             yield item
+
+
+class _GlyphSnapshot:
+    pass
+
+
+def _restore_glyphs(batch: "GlyphBatch") -> Iterator[LTChar]:
+    # The run was already positioned while the old construction hooks were
+    # active. Reconstitute its fields without invoking newly installed hooks.
+    for snapshot in batch.materialize(_GlyphSnapshot):
+        char = object.__new__(LTChar)
+        object.__getattribute__(char, "__dict__").update(vars(snapshot))
+        yield char
 
 
 def _fragment(

@@ -1,7 +1,9 @@
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
+
+_GlyphObject = TypeVar("_GlyphObject")
 
 class GlyphBatch:
     def __len__(self) -> int: ...
@@ -24,7 +26,7 @@ class GlyphBatch:
         geometry: tuple[float, float, float, float, float],
         constructors: tuple[type[BBox], type[TextStyle], type[TextFragment], type[PatternColor]],
     ) -> list[TextFragment] | None: ...
-    def materialize(self, cls: type[LTChar]) -> list[LTChar]: ...
+    def materialize(self, cls: type[_GlyphObject]) -> list[_GlyphObject]: ...
 
 class PageTree:
     def __init__(self, root: object, catalog: dict[str, Any], page_class: type,

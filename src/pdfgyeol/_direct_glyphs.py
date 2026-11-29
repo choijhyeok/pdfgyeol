@@ -17,9 +17,10 @@ from pdfminer.utils import Matrix, Point
 from pdfplumber.pdf import PDF
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
+from ._glyph_admission import FONT_METHODS, admits
 from ._native_extraction import NativePageAggregator, _HORIZONTAL_FONTS
 from ._page_form import _FormInterpreter, _PageTreePage, _PageTreePDF, _open_page_form
-from .extraction import _NativePage
+from .extraction import _NativePage, _restore_glyphs
 from .models import TextFragment, VectorEvidence
 
 if TYPE_CHECKING:
@@ -37,21 +38,10 @@ else:
 
 _ADD = LTContainer.add
 _EXTEND = LTContainer.extend
-_PYTHON_FONT_FIELDS = {
-    "decode", "get_descent", "char_width", "to_unichr", "is_vertical", "is_multibyte",
-}
-_FONT_HOOKS = tuple(
-    (font_type, name, getattr(font_type, name))
-    for font_type in _HORIZONTAL_FONTS for name in _PYTHON_FONT_FIELDS
-)
-_DEVICE_HOOKS = {
-    name: getattr(NativePageAggregator, name) for name in (
-        "begin_page", "end_page", "begin_figure", "end_figure", "render_char",
-        "render_string", "render_string_horizontal", "render_string_vertical",
-        "paint_path", "render_image",
-        "begin_tag", "end_tag", "tag_cur_item",
-    )
-}
+_PYTHON_FONT_FIELDS = frozenset(FONT_METHODS)
+# These are live-change sentinels inside an admitted page. Admission verifies
+# the defining code separately before any page operations.
+_RENDER_HORIZONTAL = NativePageAggregator.render_string_horizontal
 
 
 def _stock_layout() -> bool:
@@ -71,7 +61,7 @@ def _restore_layout(containers: list[LTContainer[Any]], batch_type: type[GlyphBa
         for index in range(len(objects) - 1, -1, -1):
             item = objects[index]
             if isinstance(item, batch_type):
-                objects[index:index + 1] = item.materialize(LTChar)
+                objects[index:index + 1] = _restore_glyphs(item)
             elif isinstance(item, LTContainer):
                 containers.append(item)
 
@@ -93,13 +83,9 @@ class _DirectDevice(NativePageAggregator):
         if batch_type is not None and self._direct:
             # Check before the live renderer reads font orientation or
             # text-state properties. Custom callbacks see real prior leaves.
-            if type(textstate) is not PDFTextState or type(graphicstate) is not PDFGraphicState:
+            if (type(textstate) is not PDFTextState or type(graphicstate) is not PDFGraphicState
+                    or "font" in vars(PDFTextState)):
                 self._retire_batches(batch_type)
-            else:
-                font = textstate.font
-                if (type(font) not in _HORIZONTAL_FONTS
-                        or not _PYTHON_FONT_FIELDS.isdisjoint(vars(font))):
-                    self._retire_batches(batch_type)
         super().render_string(textstate, seq, ncs, graphicstate)
 
     def render_string_horizontal(
@@ -115,7 +101,8 @@ class _DirectDevice(NativePageAggregator):
                 or type(container._objs) is not list or type(container).extend is not _EXTEND
                 or type(container).add is not _ADD or not _stock_layout()
                 or "extend" in vars(container) or "add" in vars(container)
-                or type(font) not in _HORIZONTAL_FONTS
+                or NativePageAggregator.render_string_horizontal is not _RENDER_HORIZONTAL
+                or type(font) not in _HORIZONTAL_FONTS or not _PYTHON_FONT_FIELDS.isdisjoint(vars(font))
                 or type(graphicstate) is not PDFGraphicState
             ):
                 self._retire_batches(batch_type)
@@ -161,13 +148,12 @@ class _DirectPage(_PageTreePage):
         batch_type = _batch_type
         if (
             batch_type is None or type(self) is not _DirectPage
-            or not isinstance(self.pdf, _PageTreePDF) or not self.pdf._using_tree
+            or type(self.pdf) is not _DirectPDF or not self.pdf._using_tree
             or self.pdf.laparams is not None or self.pdf.unicode_norm is not None
             or settings.STRICT or hasattr(self, "_layout") or hasattr(self, "_objects")
             or sys.gettrace() is not None or sys.getprofile() is not None
             or not _stock_layout()
-            or any(getattr(NativePageAggregator, name) is not hook for name, hook in _DEVICE_HOOKS.items())
-            or any(getattr(cls, name) is not hook for cls, name, hook in _FONT_HOOKS)
+            or not admits(self.pdf.rsrcmgr)
         ):
             return super()._source_objects(page_id, origin)
         _NativePage._build_layout(self, _FormInterpreter, _DirectDevice)

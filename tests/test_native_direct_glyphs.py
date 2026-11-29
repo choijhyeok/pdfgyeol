@@ -1,11 +1,15 @@
 """Direct glyph leaves and real fallback consumers on ordinary PDFs."""
 
+import subprocess
+import sys
+
 import pytest
 from pdfminer.layout import LTChar, LTFigure, LTLine
 from pdfminer.pdfinterp import PDFResourceManager
 from pdfplumber.utils.exceptions import PdfminerException
 
 from pdfgyeol import _direct_glyphs, _page_form
+from pdfgyeol import extraction
 from pdfgyeol._native_extraction import NativePageAggregator
 from pdfgyeol.extraction import _extract_page, _layout_leaves
 from test_extraction import write_pdf
@@ -126,3 +130,84 @@ def test_layout_observer_receives_original_ltchars(tmp_path, monkeypatch):
     observations.clear()
     assert _direct_glyphs._extract_direct(path) == expected
     assert before == observations and any("LTChar" in row for row in observations)
+
+
+def test_extend_callback_registered_before_direct_import(tmp_path):
+    path = tmp_path / "nested.pdf"
+    make_resource_pdf(path, compressed=False, classic=True)
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pdfminer.layout import LTChar, LTContainer
+from pdfplumber.utils.exceptions import PdfminerException
+
+stop = ValueError("stop at the original layout boundary")
+stock = LTContainer.extend
+observations = []
+
+def extend(self, chars):
+    chars = list(chars)
+    observations.append([char.get_text() for char in chars if isinstance(char, LTChar)])
+    if observations[-1]:
+        raise stop
+    return stock(self, chars)
+
+LTContainer.extend = extend
+from pdfgyeol import _direct_glyphs, _page_form
+
+def observe(extract):
+    try:
+        extract(sys.argv[1])
+    except PdfminerException as error:
+        assert error.args[0] is stop
+    else:
+        raise AssertionError("extend was bypassed")
+    events = observations[:]
+    observations.clear()
+    return events
+
+assert observe(_page_form._extract_page_form) == observe(_direct_glyphs._extract_direct)
+""", str(path)], check=True)
+
+
+def test_factory_type_error_and_call_order_match_parent(tmp_path, monkeypatch):
+    path = tmp_path / "ordinary.pdf"
+    mixed_page(path)
+    bbox, style = extraction.BBox, extraction.TextStyle
+    calls = []
+
+    def make_bbox(*args, **kwargs):
+        calls.append("bbox")
+        return bbox(*args, **kwargs)
+
+    def make_style(*args, **kwargs):
+        calls.append("style")
+        if calls.count("style") == 1:
+            raise TypeError("use stock projection")
+        return style(*args, **kwargs)
+
+    monkeypatch.setattr(extraction, "BBox", make_bbox)
+    monkeypatch.setattr(extraction, "TextStyle", make_style)
+    prior = _page_form._extract_page_form(path)
+    old_calls = calls[:]
+    calls.clear()
+    assert _direct_glyphs._extract_direct(path) == prior
+    assert calls == old_calls and calls[:2] == ["bbox", "style"]
+
+
+def test_restore_preceding_batch_without_replaying_new_constructor(tmp_path, monkeypatch):
+    path = tmp_path / "ordinary.pdf"
+    mixed_page(path)
+    with path.open("rb") as source, _direct_glyphs._open_direct(source, password=None) as pdf:
+        page = pdf.pages[0]
+        _extract_page(page, "fixture")
+        batch = page.layout._objs[0]
+        assert type(batch) is native.GlyphBatch
+
+        def stop(*args, **kwargs):
+            pytest.fail("late hook was replayed on a prior show")
+
+        monkeypatch.setattr(LTChar, "__new__", staticmethod(stop))
+        monkeypatch.setattr(LTChar, "__setattr__", stop)
+        chars = list(extraction._restore_glyphs(batch))
+        assert "".join(char.get_text() for char in chars) == "Head A"
+        assert [(char.mcid, char.tag) for char in chars] == [(7, "Span")] * 6
