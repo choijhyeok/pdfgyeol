@@ -7,6 +7,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 mod container;
 mod glyphs;
+mod graphics;
 mod lines;
 mod pages;
 mod text;
@@ -36,6 +37,7 @@ enum Token<'data, 'py> {
     Keyword(&'data [u8]),
 }
 
+#[derive(Clone, Copy)]
 enum Number {
     Int(i64),
     Float(f64),
@@ -60,6 +62,13 @@ impl Argument {
         match self {
             Self::Number(number) => number.into_object(py),
             Self::Object(value) => value.into_bound(py),
+        }
+    }
+
+    fn to_object<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match self {
+            Self::Number(number) => number.into_object(py),
+            Self::Object(value) => value.bind(py).clone(),
         }
     }
 }
@@ -418,6 +427,7 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         mut self,
         interpreter: &Bound<'py, PyAny>,
         operators: &Bound<'py, PyDict>,
+        owned: Option<graphics::Bindings>,
     ) -> ParseResult<ContentDispatch> {
         let mut methods = HashMap::new();
         let mut instructions = Vec::new();
@@ -433,26 +443,38 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                     instructions,
                     operands,
                     interpreter: Some(interpreter.clone().unbind()),
+                    owned,
+                    graphics_counts: graphics::Counts::default(),
                 });
             }
             match self.token(0)? {
                 Token::Operand(value) => operands.push(Argument::Object(value.unbind())),
                 Token::Number(value) => operands.push(Argument::Number(value)),
                 Token::Keyword(word) => {
-                    let (method, arity) = match methods.entry(word) {
+                    let (method, arity, operation) = match methods.entry(word) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let name = str::from_utf8(word).expect("ASCII keyword");
                             let operator =
                                 operators.get_item(name)?.ok_or(ParseError::Unsupported)?;
-                            entry.insert(operator.extract::<(Bound<'py, PyAny>, usize)>()?)
+                            let (method, arity) = operator.extract::<(Bound<'py, PyAny>, usize)>()?;
+                            let operation = if let Some(scope) = &owned {
+                                scope.operation(self.py, word, &method)?
+                            } else {
+                                None
+                            };
+                            entry.insert((method, arity, operation))
                         }
                     };
                     if operands.len() - end != *arity {
                         return Err(ParseError::Unsupported);
                     }
                     end = operands.len();
-                    instructions.push((method.clone().unbind(), *arity));
+                    instructions.push(Instruction {
+                        method: method.clone().unbind(),
+                        arity: *arity as u32, // validated against the bounded token count
+                        operation: *operation,
+                    });
                 }
             }
         }
@@ -480,10 +502,18 @@ fn parse_content<'py>(
 
 #[pyclass(module = "pdfgyeol._native")]
 struct ContentDispatch {
-    instructions: Vec<(Py<PyAny>, usize)>,
+    instructions: Vec<Instruction>,
     // One buffer per validated stream. Only top-level numbers stay unboxed.
     operands: Vec<Argument>,
     interpreter: Option<Py<PyAny>>,
+    owned: Option<graphics::Bindings>,
+    graphics_counts: graphics::Counts,
+}
+
+struct Instruction {
+    method: Py<PyAny>,
+    arity: u32,
+    operation: Option<graphics::Op>,
 }
 
 #[pymethods]
@@ -492,16 +522,31 @@ impl ContentDispatch {
         self.instructions.len()
     }
 
+    fn graphics_counts(&self) -> [usize; graphics::OP_COUNT] {
+        self.graphics_counts.executed
+    }
+
+    fn graphics_groups(&self) -> ([usize; graphics::OP_COUNT], usize, usize) {
+        let counts = &self.graphics_counts;
+        (counts.declined, counts.runs, counts.longest)
+    }
+
     fn run(&mut self, py: Python<'_>) -> PyResult<()> {
         let Some(interpreter) = self.interpreter.take() else {
             return Ok(());
         };
         let interpreter = interpreter.bind(py);
+        if let Some(scope) = self.owned.take() {
+            return graphics::run(
+                py, interpreter, scope, self.instructions.drain(..),
+                &std::mem::take(&mut self.operands), &mut self.graphics_counts,
+            );
+        }
         // Drain both buffers even if a handler raises, like the eager plan.
         let mut operands = self.operands.drain(..);
         let instructions = self.instructions.drain(..);
         let no_operands = PyTuple::new(py, [interpreter])?;
-        for (method, arity) in instructions {
+        for Instruction { method, arity, .. } in instructions {
             if arity == 0 {
                 method.bind(py).call1(&no_operands)?;
             } else {
@@ -535,7 +580,19 @@ fn prepare_dispatch(
     if data.len() > MAX_STREAM_BYTES {
         return Ok(None);
     }
-    match ContentParser::new(py, data, literal, keyword).prepare_dispatch(interpreter, operators) {
+    dispatch(py, data, literal, keyword, interpreter, operators, None)
+}
+
+fn dispatch(
+    py: Python<'_>,
+    data: &[u8],
+    literal: &Bound<'_, PyAny>,
+    keyword: &Bound<'_, PyAny>,
+    interpreter: &Bound<'_, PyAny>,
+    operators: &Bound<'_, PyDict>,
+    owned: Option<graphics::Bindings>,
+) -> PyResult<Option<ContentDispatch>> {
+    match ContentParser::new(py, data, literal, keyword).prepare_dispatch(interpreter, operators, owned) {
         Ok(dispatch) => Ok(Some(dispatch)),
         Err(ParseError::Unsupported) => Ok(None),
         Err(ParseError::Python(error)) => Err(error),
@@ -554,6 +611,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ContentDispatch>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
+    module.add_function(wrap_pyfunction!(graphics::prepare_graphics_dispatch, module)?)?;
+    module.add_function(wrap_pyfunction!(graphics::register_resources, module)?)?;
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_glyphs, module)?)?;

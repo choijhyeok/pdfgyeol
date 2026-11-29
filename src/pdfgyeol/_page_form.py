@@ -139,11 +139,12 @@ class _PageTreePage(_NativePage):
         if not isinstance(self.pdf, _PageTreePDF) or not self.pdf._using_tree:
             return super().layout
         if not hasattr(self, "_layout"):
-            _NativePage._build_layout(self, _FormInterpreter)
+            _NativePage._build_layout(self, self.pdf._interpreter_type)
         return self._layout
 
 
 class _PageTreePDF(_ContainerPDF):
+    _interpreter_type: type[_FormInterpreter] = _FormInterpreter
     _started_tree = False
     _using_tree = False
 
@@ -224,10 +225,12 @@ class _PageTreePDF(_ContainerPDF):
                     pass
 
 
-def _open_page_form(stream: BufferedReader, *, password: str | None) -> PDF:
+def _open_page_form(
+    stream: BufferedReader, *, password: str | None, pdf_type: type[_PageTreePDF] = _PageTreePDF,
+) -> PDF:
     if _new_tree is None or _execute_xobject is None:
         return _open_resolver(stream, password=password)
-    return open_container(stream, password=password, document_type=_PageDocument, pdf_type=_PageTreePDF)
+    return open_container(stream, password=password, document_type=_PageDocument, pdf_type=pdf_type)
 
 
 def _extract_page_form(path: str | Path, *, password: str | None = None) -> Document:

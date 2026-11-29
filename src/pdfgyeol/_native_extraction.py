@@ -33,10 +33,10 @@ else:
     _parse_content = parse_content
 
 _Operator = tuple[Callable[..., None], int]
-_prepare_dispatch: Callable[
+_DispatchFactory = Callable[
     [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any], PDFPageInterpreter, dict[str, _Operator]],
-    "ContentDispatch | None",
-] | None
+    "ContentDispatch | None"]
+_prepare_dispatch: _DispatchFactory | None
 try:
     from ._native import prepare_dispatch
 except ImportError:
@@ -107,7 +107,10 @@ class NativeInterpreter(PDFPageInterpreter):
             return
         NativeInterpreter._execute_native(self, streams, _OPERATORS)
 
-    def _execute_native(self, streams: Sequence[object], operators: dict[str, _Operator]) -> None:
+    def _execute_native(
+        self, streams: Sequence[object], operators: dict[str, _Operator],
+        prepare: _DispatchFactory | None = None, live_ops: dict[str, str] | None = None,
+    ) -> None:
         if (_parse_content is None or len(streams) != 1 or settings.STRICT
                 or any(logger.isEnabledFor(logging.DEBUG) for logger in _LOGGERS)):
             super().execute(streams)
@@ -123,8 +126,9 @@ class NativeInterpreter(PDFPageInterpreter):
         # Audited handlers consume operands but never add to the stack. An
         # initially empty stack stays empty if every arity matches, including
         # zero-arity color handlers that pop their own operands.
-        if _prepare_dispatch is not None and not self.argstack:
-            dispatch = _prepare_dispatch(data, LIT, KWD, self, operators)
+        prepare = _prepare_dispatch if prepare is None else prepare
+        if prepare is not None and not self.argstack:
+            dispatch = prepare(data, LIT, KWD, self, operators)
             if dispatch is not None:
                 self.stream_ids.clear()
                 self.stream_ids.add(stream.objid)
@@ -147,13 +151,20 @@ class NativeInterpreter(PDFPageInterpreter):
                 self.argstack.extend(operands)
                 continue
             method, arity = operator
+            live_name = live_ops.get(name) if live_ops is not None and name is not None else None
             if not self.argstack and len(operands) == arity:
-                method(self, *operands)
+                if live_name is None:
+                    method(self, *operands)
+                else:
+                    getattr(self, live_name)(*operands)
                 continue
             self.argstack.extend(operands)
             args = self.pop(arity)
             if len(args) == arity:
-                method(self, *args)
+                if live_name is None:
+                    method(self, *args)
+                else:
+                    getattr(self, live_name)(*args)
 
 
 class NativePageAggregator(PDFPageAggregatorWithMarkedContent):

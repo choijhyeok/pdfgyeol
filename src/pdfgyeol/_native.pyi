@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
@@ -47,6 +47,8 @@ def parse_content(
 class ContentDispatch:
     def __len__(self) -> int: ...
     def run(self) -> None: ...
+    def graphics_counts(self) -> list[int]: ...
+    def graphics_groups(self) -> tuple[list[int], int, int]: ...
 
 def prepare_dispatch(
     data: bytes,
@@ -55,6 +57,19 @@ def prepare_dispatch(
     interpreter: object,
     operators: dict[str, tuple[Callable[..., None], int]],
 ) -> ContentDispatch | None: ...
+
+def prepare_graphics_dispatch(
+    data: bytes,
+    factories: tuple[Callable[[str | bytes], Any], Callable[[bytes], Any]],
+    interpreter: object,
+    operators: dict[str, tuple[Callable[..., None], int]],
+    bindings: tuple[Mapping[str, Any], dict[str, Callable[..., None]], object],
+) -> ContentDispatch | None: ...
+
+def register_resources(
+    interpreter: object, resources: dict[object, object], upstream: object,
+    colorspace: Callable[[object], object],
+) -> tuple[int, int]: ...
 
 def horizontal_glyphs(
     items: list[tuple[float, str, bool] | int | float],
