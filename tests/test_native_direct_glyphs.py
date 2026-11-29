@@ -194,20 +194,29 @@ def test_factory_type_error_and_call_order_match_parent(tmp_path, monkeypatch):
     assert calls == old_calls and calls[:2] == ["bbox", "style"]
 
 
-def test_restore_preceding_batch_without_replaying_new_constructor(tmp_path, monkeypatch):
+def test_restore_preceding_batch_without_replaying_new_constructor(tmp_path):
     path = tmp_path / "ordinary.pdf"
     mixed_page(path)
-    with path.open("rb") as source, _direct_glyphs._open_direct(source, password=None) as pdf:
-        page = pdf.pages[0]
-        _extract_page(page, "fixture")
-        batch = page.layout._objs[0]
-        assert type(batch) is native.GlyphBatch
+    # Changing __new__ can change CPython's inherited slot dispatch even
+    # after attribute deletion. Keep the observer out of the main runner.
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from pdfminer.layout import LTChar
+from pdfgyeol import _direct_glyphs, _native, extraction
 
-        def stop(*args, **kwargs):
-            pytest.fail("late hook was replayed on a prior show")
+with Path(sys.argv[1]).open("rb") as source, _direct_glyphs._open_direct(source, password=None) as pdf:
+    page = pdf.pages[0]
+    extraction._extract_page(page, "fixture")
+    batch = page.layout._objs[0]
+    assert type(batch) is _native.GlyphBatch
 
-        monkeypatch.setattr(LTChar, "__new__", staticmethod(stop))
-        monkeypatch.setattr(LTChar, "__setattr__", stop)
-        chars = list(extraction._restore_glyphs(batch))
-        assert "".join(char.get_text() for char in chars) == "Head A"
-        assert [(char.mcid, char.tag) for char in chars] == [(7, "Span")] * 6
+    def stop(*args, **kwargs):
+        raise AssertionError("late hook was replayed on a prior show")
+
+    LTChar.__new__ = staticmethod(stop)
+    LTChar.__setattr__ = stop
+    chars = list(extraction._restore_glyphs(batch))
+    assert "".join(char.get_text() for char in chars) == "Head A"
+    assert [(char.mcid, char.tag) for char in chars] == [(7, "Span")] * 6
+""", str(path)], check=True)
