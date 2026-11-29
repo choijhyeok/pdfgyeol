@@ -141,6 +141,7 @@ def handoff_classic_xrefs(stream: BufferedReader, pdf: PDF, tail: bytes) -> _XRe
     if start is None:
         return None
     slices = []
+    visited: set[int] = set()
     for xref in xrefs:
         xref_fields = instance_fields(xref)
         if xref_fields is None:
@@ -151,12 +152,13 @@ def handoff_classic_xrefs(stream: BufferedReader, pdf: PDF, tail: bytes) -> _XRe
             or any(type(key) is not str for key in trailer)
             or "Encrypt" in trailer or "XRefStm" in trailer
             or type(offsets) is not dict or len(offsets) > 32_768
-            or type(start) is not int or start <= 0
+            or type(start) is not int or not 0 < start < 1 << 31 or start in visited
         ):
             return None
+        visited.add(start)
         slices.append((start, offsets))
         prev = trailer.get("Prev")
-        if "Prev" in trailer and (type(prev) is not int or not 0 < prev < start):
+        if "Prev" in trailer and type(prev) is not int:
             return None
         start = prev
     if start is not None or len(slices) != len(xrefs):
@@ -171,9 +173,14 @@ def handoff_classic_xrefs(stream: BufferedReader, pdf: PDF, tail: bytes) -> _XRe
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             return None
-        end = info.st_size
+        # Linearized PDFs may place an earlier logical revision later in
+        # the file. Bound each read by physical, not logical, order.
+        physical = sorted(visited)
+        boundaries = dict(zip(physical, [*physical[1:], info.st_size], strict=True))
         for offset, offsets in slices:
-            size = min(end - offset, _XREF_READ, budget)
+            # A free-heavy or unusually padded table can decline. The
+            # slack keeps small tables from copying unrelated PDF bodies.
+            size = min(boundaries[offset] - offset, len(offsets) * 28 + 4096, _XREF_READ, budget)
             if size <= 0:
                 return None
             data = pread(fd, size, offset)
@@ -181,7 +188,6 @@ def handoff_classic_xrefs(stream: BufferedReader, pdf: PDF, tail: bytes) -> _XRe
                 return None
             revisions.append((data, offsets))
             budget -= size
-            end = offset
     except (OSError, ValueError):
         return None
     return accept(revisions)
