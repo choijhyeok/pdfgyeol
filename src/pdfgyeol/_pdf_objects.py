@@ -300,6 +300,7 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
             or type(doc) is not PDFDocument or type(stream) is not io.BufferedReader
             or type(stream.raw) is not io.FileIO):
         return
+    raw = stream.raw
     # Reading instance state for eligibility must not invoke a user
     # __getattribute__ hook before the stock reader gets its turn.
     owner = object.__getattribute__(doc, "__dict__")
@@ -315,7 +316,7 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
     parser_fields = object.__getattribute__(parser, "__dict__")
     if parser_fields.get("fp") is not stream or parser_fields.get("fallback") is not False:
         return
-    if not _IO_OVERRIDES.isdisjoint(vars(stream)) or not _IO_OVERRIDES.isdisjoint(vars(stream.raw)):
+    if not _IO_OVERRIDES.isdisjoint(vars(stream)) or not _IO_OVERRIDES.isdisjoint(vars(raw)):
         return
     try:
         fd = stream.fileno()
@@ -334,13 +335,14 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
         current = vars(PDFDocument).get("_getobj_parse")
         owner = object.__getattribute__(doc, "__dict__")
         fields = object.__getattribute__(parser, "__dict__")
-        if (current is stock and type(pos) is int and type(objid) is int
+        if (current is stock and type(doc) is PDFDocument and type(parser) is PDFParser
+                and type(pos) is int and type(objid) is int
                 and 0 <= pos < (1 << 63) and 0 < objid < (1 << 63)
                 and owner.get("_parser") is parser and owner.get("encryption") is None
                 and owner.get("decipher") is None and fields.get("doc") is doc
                 and fields.get("fallback") is False and fields.get("fp") is stream
-                and _PARSER_OVERRIDES.isdisjoint(fields) and _IO_OVERRIDES.isdisjoint(vars(stream))
-                and _IO_OVERRIDES.isdisjoint(vars(stream.raw))):
+                and stream.raw is raw and _PARSER_OVERRIDES.isdisjoint(fields)
+                and _IO_OVERRIDES.isdisjoint(vars(stream)) and _IO_OVERRIDES.isdisjoint(vars(raw))):
             try:
                 data = pread(fd, _WINDOW, pos)
             except OSError:
@@ -360,7 +362,7 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
                     if string:
                         parser.paren = 0
                     return value
-        if current is stock:
+        if current is stock and type(doc) is PDFDocument:
             return stock(doc, pos, objid)
         # Binding with the live descriptor preserves late class hooks.
         descriptor = inspect.getattr_static(type(doc), "_getobj_parse")

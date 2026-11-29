@@ -234,6 +234,18 @@ def test_late_attribute_observer_sees_only_stock_reads(mixed_container, object_r
         assert actual_events == events
 
 
+def test_detached_buffer_uses_stock_io_error(mixed_container, object_reader):
+    source = mixed_container.open("rb")
+    doc = PDFDocument(PDFParser(source))
+    object_reader.enable_object_reader(doc, source)
+    raw = source.detach()
+    try:
+        with pytest.raises(ValueError, match="raw stream has been detached"):
+            doc.getobj(11)
+    finally:
+        raw.close()
+
+
 def test_debug_and_strict_use_stock(mixed_container, object_reader, monkeypatch, caplog):
     native = object_reader.parse_indirect
 
