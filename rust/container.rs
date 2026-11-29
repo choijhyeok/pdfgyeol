@@ -13,6 +13,7 @@ const MAX_RANGES: usize = 256;
 const MAX_MEMBERS: usize = 4096;
 const MAX_MEMBER_BYTES: usize = 64 * 1024;
 const MAX_VALUE_TOKENS: usize = 8192;
+const MAX_DIRECT_BYTES: usize = 4096;
 
 struct Range {
     first: u32,
@@ -183,6 +184,7 @@ struct Member<'a> {
     data: &'a [u8],
     end: usize,
     budget: usize,
+    allow_null: bool,
 }
 
 impl<'a> Member<'a> {
@@ -392,7 +394,7 @@ impl<'a> Member<'a> {
                 self.hex()
             }
             _ => match self.lexeme()? {
-                b"null" => Some(Value::Null),
+                b"null" if self.allow_null => Some(Value::Null),
                 b"true" => Some(Value::Boolean(true)),
                 b"false" => Some(Value::Boolean(false)),
                 _ => None,
@@ -460,6 +462,7 @@ impl ObjectStream {
             data: &bytes[start..end],
             end,
             budget: MAX_VALUE_TOKENS,
+            allow_null: true,
         };
         let Some(value) = parser.value(0) else {
             return Ok(None);
@@ -473,4 +476,97 @@ impl ObjectStream {
         let value = value.into_python(py, literal, keyword, reference)?;
         Ok(Some((value,)))
     }
+}
+
+struct DirectRecord<'a> {
+    value: Value<'a>,
+    payload: Option<&'a [u8]>,
+}
+
+fn read_direct(data: &[u8], objid: u32, generation: u16) -> Option<DirectRecord<'_>> {
+    if data.len() > MAX_DIRECT_BYTES {
+        return None;
+    }
+    let mut parser = Member {
+        data,
+        end: data.len(),
+        budget: MAX_VALUE_TOKENS,
+        // File objects treat null differently from PDFStreamParser.
+        // Let stock handle null until the two grammar variants are owned.
+        allow_null: false,
+    };
+    parser.skip();
+    if unsigned(parser.lexeme()?)? != objid {
+        return None;
+    }
+    parser.skip();
+    if unsigned(parser.lexeme()?)? != u32::from(generation) {
+        return None;
+    }
+    parser.skip();
+    if parser.lexeme()? != b"obj" {
+        return None;
+    }
+    let value = parser.value(0)?;
+    parser.skip();
+    let marker = parser.lexeme()?;
+    if data[..data.len() - parser.data.len()].contains(&0) {
+        return None;
+    }
+    let payload = match marker {
+        b"endobj" => None,
+        b"stream" => {
+            let Value::Dictionary(ref attrs) = value else {
+                return None;
+            };
+            let mut lengths = attrs.iter().filter(|(key, _)| *key == "Length");
+            let (_, Value::Number(Number::Int(length))) = lengths.next()? else {
+                return None;
+            };
+            if lengths.next().is_some()
+                || !(parser.take(b"\r\n") || parser.take(b"\n") || parser.take(b"\r"))
+            {
+                return None;
+            }
+            let length = usize::try_from(*length).ok()?;
+            let payload = parser.data.get(..length)?;
+            let trailer = &parser.data[length..];
+            parser.data = trailer;
+            parser.skip();
+            if parser.lexeme()? != b"endstream" {
+                return None;
+            }
+            parser.skip();
+            if parser.lexeme()? != b"endobj"
+                || trailer[..trailer.len() - parser.data.len()].contains(&0)
+            {
+                return None;
+            }
+            Some(payload)
+        }
+        _ => return None,
+    };
+    Some(DirectRecord { value, payload })
+}
+
+/// Materialize only a complete object at the selected xref position.
+#[pyfunction]
+pub(crate) fn decode_direct_object<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    identity: (u32, u16),
+    literal: &Bound<'py, PyAny>,
+    keyword: &Bound<'py, PyAny>,
+    reference: &Bound<'py, PyAny>,
+    stream: &Bound<'py, PyAny>,
+) -> PyResult<Option<(Bound<'py, PyAny>,)>> {
+    let Some(record) = read_direct(data, identity.0, identity.1) else {
+        return Ok(None);
+    };
+    let value = record.value.into_python(py, literal, keyword, reference)?;
+    let value = match record.payload {
+        Some(payload) => stream.call1((value, PyBytes::new(py, payload)))?,
+        None => value,
+    };
+    Ok(Some((value,)))
 }

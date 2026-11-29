@@ -18,6 +18,12 @@ class ObjectStream:
 
 def index_object_stream(data: bytes, count: int, first: int) -> ObjectStream | None: ...
 
+def decode_direct_object(
+    data: bytes, identity: tuple[int, int], literal: Callable[[str], object],
+    keyword: Callable[[bytes], object], reference: Callable[[int], object],
+    stream: Callable[[dict[str, Any], bytes], object],
+) -> tuple[object] | None: ...
+
 def parse_content(
     data: bytes,
     literal: Callable[[str | bytes], Any],

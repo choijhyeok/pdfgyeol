@@ -138,9 +138,12 @@ class _ContainerDocument(PDFDocument):
             plan = index_xref(data, (a, b, c), ranges)
             if plan is None:
                 return
-            replacements.append(_NativeXRef(xref, plan))
+            replacements.append(self._native_xref(xref, plan))
         xrefs[:] = replacements
         self._owns_xrefs = True
+
+    def _native_xref(self, stock: PDFXRefStream, plan: BinaryXRef) -> _NativeXRef:
+        return _NativeXRef(stock, plan)
 
     def _member_ref(self, objid: int) -> PDFObjRef:
         factory: Callable[[_ContainerDocument, int], PDFObjRef] = getattr(pdfparser, "PDFObjRef")
@@ -222,7 +225,10 @@ class _ContainerDocument(PDFDocument):
 class _ContainerPDF(PDF):
     """Own the document factory, then use pdfplumber's live page interface."""
 
-    def __init__(self, stream: BufferedReader, pages: list[int] | None = None) -> None:
+    def __init__(
+        self, stream: BufferedReader, pages: list[int] | None = None,
+        document_type: type[_ContainerDocument] = _ContainerDocument,
+    ) -> None:
         self.stream = stream
         self.stream_is_external = True
         self.path = None
@@ -232,7 +238,7 @@ class _ContainerPDF(PDF):
         self.unicode_norm = None
         self.raise_unicode_errors = True
         try:
-            self.doc = _ContainerDocument(PDFParser(stream))
+            self.doc = document_type(PDFParser(stream))
         except Exception as error:
             raise PdfminerException(error)
         self.rsrcmgr = PDFResourceManager()
@@ -250,7 +256,10 @@ class _ContainerPDF(PDF):
                 )
 
 
-def open_container(stream: BufferedReader, *, password: str | None) -> PDF:
+def open_container(
+    stream: BufferedReader, *, password: str | None,
+    document_type: type[_ContainerDocument] = _ContainerDocument,
+) -> PDF:
     if (
         password is not None or type(stream) is not BufferedReader
         or _index_xref is None or _index_members is None or settings.STRICT
@@ -260,7 +269,7 @@ def open_container(stream: BufferedReader, *, password: str | None) -> PDF:
         or any(logger.isEnabledFor(logging.DEBUG) for logger in _LOGGERS)
     ):
         return pdfplumber.open(stream, password=password)
-    return _ContainerPDF(stream)
+    return _ContainerPDF(stream, document_type=document_type)
 
 
 def _extract_owned(path: str | Path, *, password: str | None = None) -> Document:

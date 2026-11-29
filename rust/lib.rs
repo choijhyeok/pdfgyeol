@@ -547,6 +547,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<container::ObjectStream>()?;
     module.add_function(wrap_pyfunction!(container::index_binary_xref, module)?)?;
     module.add_function(wrap_pyfunction!(container::index_object_stream, module)?)?;
+    module.add_function(wrap_pyfunction!(container::decode_direct_object, module)?)?;
     module.add_class::<ContentDispatch>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
