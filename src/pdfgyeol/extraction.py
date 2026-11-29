@@ -12,6 +12,7 @@ from pdfminer import settings
 from pdfminer.layout import LTChar, LTContainer, LTItem, LTLine, LTPage
 from pdfminer.utils import Point
 from pdfplumber.page import Page as PDFPage
+from pdfplumber.pdf import PDF as PlumberPDF
 
 from .models import (
     BBox, Color, Document, ImageEvidence, Page, PageKind, PathSegment, PatternColor,
@@ -345,10 +346,10 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
             if native_available():
                 page_class = _NativePage
         with pdfplumber.open(stream, password=password) as pdf:
-            if page_class is _NativePage:
+            if page_class is _NativePage and type(pdf) is PlumberPDF:
                 from ._pdf_objects import enable_object_reader
 
-                enable_object_reader(pdf.doc, stream)
+                enable_object_reader(object.__getattribute__(pdf, "__dict__").get("doc"), stream)
             pages = []
             for source in pdf.pages:
                 if project_chars:

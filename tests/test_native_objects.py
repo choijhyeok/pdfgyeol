@@ -212,6 +212,28 @@ def test_late_descriptor_raises_once_at_stock_boundary(mixed_container, object_r
         assert events == [doc] and parser_state(doc) == before
 
 
+def test_late_attribute_observer_sees_only_stock_reads(mixed_container, object_reader, monkeypatch):
+    events = []
+    names = {"_parser", "encryption", "decipher", "__dict__"}
+    original = PDFDocument.__getattribute__
+
+    def record(doc, name):
+        if name in names:
+            events.append(name)
+        return original(doc, name)
+
+    with mixed_container.open("rb") as f, mixed_container.open("rb") as other:
+        actual, expected = PDFDocument(PDFParser(f)), PDFDocument(PDFParser(other))
+        object_reader.enable_object_reader(actual, f)
+        assert "_getobj_parse" in vars(actual)
+        monkeypatch.setattr(PDFDocument, "__getattribute__", record)
+        got = actual.getobj(11)
+        actual_events = events[:]
+        events.clear()
+        assert typed(got) == typed(expected.getobj(11))
+        assert actual_events == events
+
+
 def test_debug_and_strict_use_stock(mixed_container, object_reader, monkeypatch, caplog):
     native = object_reader.parse_indirect
 

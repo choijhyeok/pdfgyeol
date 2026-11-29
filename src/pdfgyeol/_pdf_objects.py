@@ -13,7 +13,7 @@ import sys
 from functools import lru_cache
 from hashlib import sha256
 from types import BuiltinFunctionType, CodeType, FunctionType, MethodType
-from typing import Callable, Mapping
+from typing import Callable, Mapping, cast
 
 from pdfminer import casting, pdfdocument, pdfparser, pdftypes, psparser, settings, utils
 from pdfminer.pdfdocument import PDFDocument, PDFXRef, PDFXRefStream
@@ -218,8 +218,10 @@ def _audit() -> Callable[[], bool] | None:
         else:
             slots.append((vars(target), name, expected))
     for cls, fields in (
+        (PDFDocument, ("_parser", "encryption", "decipher", "xrefs")),
         (PDFParser, ("bufpos", "buf", "charpos", "_curtokenpos", "_curtoken", "_parse1",
-                     "_tokens", "eof", "context", "curtype", "curstack", "results", "paren")),
+                     "_tokens", "eof", "context", "curtype", "curstack", "results", "paren",
+                     "doc", "fallback", "fp")),
         (psparser.PSLiteral, ("name",)), (psparser.PSKeyword, ("name",)),
         (pdftypes.PDFObjRef, ("doc", "objid")),
         (pdftypes.PDFStream, ("attrs", "rawdata", "decipher", "data", "objid", "genno")),
@@ -293,17 +295,25 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
     """Attach to this document after stock xref and encryption handling."""
     reader = parse_indirect
     pread = getattr(os, "pread", None)
-    parser = doc._parser
     if (reader is None or type(pread) is not BuiltinFunctionType
             or pread.__name__ != "pread" or pread.__module__ != "posix"
-            or type(doc) is not PDFDocument or "_getobj_parse" in vars(doc)
-            or doc.encryption is not None or doc.decipher is not None
-            or type(parser) is not PDFParser or type(stream) is not io.BufferedReader
-            or type(stream.raw) is not io.FileIO or parser.fp is not stream
-            or parser.fallback or not doc.xrefs
+            or type(doc) is not PDFDocument or type(stream) is not io.BufferedReader
+            or type(stream.raw) is not io.FileIO):
+        return
+    # Reading instance state for eligibility must not invoke a user
+    # __getattribute__ hook before the stock reader gets its turn.
+    owner = object.__getattribute__(doc, "__dict__")
+    parser = cast(PDFParser | None, owner.get("_parser"))
+    xrefs = owner.get("xrefs")
+    if ("_getobj_parse" in owner or owner.get("encryption") is not None
+            or owner.get("decipher") is not None or type(parser) is not PDFParser
+            or type(xrefs) is not list or not xrefs
             or any(type(xref) not in (PDFXRef, PDFXRefStream)
                    or type(trailer := vars(xref).get("trailer")) is not dict
-                   or "Encrypt" in trailer for xref in doc.xrefs)):
+                   or "Encrypt" in trailer for xref in xrefs)):
+        return
+    parser_fields = object.__getattribute__(parser, "__dict__")
+    if parser_fields.get("fp") is not stream or parser_fields.get("fallback") is not False:
         return
     if not _IO_OVERRIDES.isdisjoint(vars(stream)) or not _IO_OVERRIDES.isdisjoint(vars(stream.raw)):
         return
@@ -314,7 +324,7 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
     except (OSError, ValueError):
         return
     unchanged = _audit()
-    if unchanged is None:
+    if unchanged is None or not unchanged():
         return
     stock = PDFDocument._getobj_parse
     factories = (doc, psparser.LIT, psparser.literal_name, pdftypes.PDFObjRef, pdftypes.PDFStream,
@@ -322,13 +332,15 @@ def enable_object_reader(doc: PDFDocument, stream: io.BufferedReader) -> None:
 
     def read(pos: int, objid: int) -> object:
         current = vars(PDFDocument).get("_getobj_parse")
+        owner = object.__getattribute__(doc, "__dict__")
+        fields = object.__getattribute__(parser, "__dict__")
         if (current is stock and type(pos) is int and type(objid) is int
                 and 0 <= pos < (1 << 63) and 0 < objid < (1 << 63)
-                and doc._parser is parser and doc.encryption is None and doc.decipher is None
-                and parser.doc is doc and parser.fallback is False
-                and _PARSER_OVERRIDES.isdisjoint(vars(parser))
-                and _IO_OVERRIDES.isdisjoint(vars(stream)) and _IO_OVERRIDES.isdisjoint(vars(stream.raw))
-                and parser.fp is stream):
+                and owner.get("_parser") is parser and owner.get("encryption") is None
+                and owner.get("decipher") is None and fields.get("doc") is doc
+                and fields.get("fallback") is False and fields.get("fp") is stream
+                and _PARSER_OVERRIDES.isdisjoint(fields) and _IO_OVERRIDES.isdisjoint(vars(stream))
+                and _IO_OVERRIDES.isdisjoint(vars(stream.raw))):
             try:
                 data = pread(fd, _WINDOW, pos)
             except OSError:
