@@ -8,6 +8,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 mod container;
 mod glyphs;
 mod lines;
+mod pages;
 mod text;
 mod vector;
 
@@ -543,6 +544,8 @@ fn prepare_dispatch(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<pages::PageTree>()?;
+    module.add_function(wrap_pyfunction!(pages::execute_xobject, module)?)?;
     module.add_class::<container::BinaryXRef>()?;
     module.add_class::<container::ObjectStream>()?;
     module.add_function(wrap_pyfunction!(container::index_binary_xref, module)?)?;

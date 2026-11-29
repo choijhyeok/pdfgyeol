@@ -11,6 +11,7 @@ from unicodedata import normalize
 import pdfplumber
 from pdfminer import settings
 from pdfminer.layout import LTChar, LTContainer, LTItem, LTLine, LTPage
+from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.utils import Point
 from pdfplumber.page import Page as PDFPage
 from pdfplumber.pdf import PDF
@@ -183,21 +184,26 @@ class _NativePage(_ExtractionPage):
     @property
     def layout(self) -> LTPage:
         if not hasattr(self, "_layout"):
-            # Match pdfplumber's Page.layout with the audited interpreter adapter.
-            from pdfplumber.utils.exceptions import PdfminerException
+            from ._native_extraction import NativeInterpreter
 
-            from ._native_extraction import NativeInterpreter, NativePageAggregator
-
-            device = NativePageAggregator(
-                self.pdf.rsrcmgr, pageno=self.page_number, laparams=self.pdf.laparams,
-            )
-            interpreter = NativeInterpreter(self.pdf.rsrcmgr, device)
-            try:
-                interpreter.process_page(self.page_obj)
-            except Exception as error:
-                raise PdfminerException(error)
-            self._layout: LTPage = device.get_result()
+            _NativePage._build_layout(self, NativeInterpreter)
         return self._layout
+
+    def _build_layout(self, interpreter_type: type[PDFPageInterpreter]) -> None:
+        # Match pdfplumber's Page.layout with the audited interpreter adapter.
+        from pdfplumber.utils.exceptions import PdfminerException
+
+        from ._native_extraction import NativePageAggregator
+
+        device = NativePageAggregator(
+            self.pdf.rsrcmgr, pageno=self.page_number, laparams=self.pdf.laparams,
+        )
+        interpreter = interpreter_type(self.pdf.rsrcmgr, device)
+        try:
+            interpreter.process_page(self.page_obj)
+        except Exception as error:
+            raise PdfminerException(error)
+        self._layout: LTPage = device.get_result()
 
 
 def _color(value: Any) -> Color:
@@ -337,6 +343,7 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
 
 def _extract_pdf(
     path: str | Path, *, password: str | None, opener: _PDFOpener | None = None,
+    native_page: type[_NativePage] | None = None,
 ) -> Document:
     # Hash and parse the same open file, without loading the whole file into memory.
     with Path(path).open("rb") as stream:
@@ -356,12 +363,12 @@ def _extract_pdf(
             from ._native_extraction import native_available
 
             if native_available():
-                page_class = _NativePage
+                page_class = native_page or _NativePage
         open_pdf = opener if opener is not None and project_chars else pdfplumber.open
         with open_pdf(stream, password=password) as pdf:
             pages = []
             for source in pdf.pages:
-                if project_chars:
+                if project_chars and (native_page is None or type(source) is not page_class):
                     source = page_class(
                         pdf, source.page_obj, source.page_number, source.initial_doctop,
                     )

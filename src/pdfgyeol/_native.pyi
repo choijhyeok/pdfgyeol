@@ -3,6 +3,20 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+class PageTree:
+    def __init__(self, root: object, catalog: dict[str, Any], inheritable: set[str],
+                 branch_type: object, leaf_type: object) -> None: ...
+    def next_page(
+        self, resolve_node: Callable[[object], tuple[int, dict[str, Any]]],
+        list_value: Callable[[object], object], strict: bool,
+    ) -> tuple[int, dict[str, Any]] | None: ...
+    def visits(self) -> int: ...
+
+def execute_xobject(
+    interpreter: object, name: str, stream_value: Callable[[object], object], form_type: object,
+    mult_matrix: Callable[..., object],
+) -> bool: ...
+
 class BinaryXRef:
     def position(self, objid: int) -> tuple[int | None, int, int] | None: ...
 

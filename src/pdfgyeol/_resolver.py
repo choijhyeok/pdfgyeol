@@ -59,6 +59,11 @@ _PARSER_OVERRIDES = ("seek", "nexttoken", "nextobject", "do_keyword", "nextline"
 class _DirectLocation:
     current: tuple[int, int, int] | None = None
 
+    def note(self, objid: int, position: tuple[int | None, int, int]) -> None:
+        stream, offset, generation = position
+        if stream is None and type(objid) is int:
+            self.current = (objid, offset, generation)
+
 
 class _ResolverXRef(_NativeXRef):
     def __init__(self, stock: PDFXRefStream, plan: BinaryXRef, location: _DirectLocation) -> None:
@@ -68,9 +73,7 @@ class _ResolverXRef(_NativeXRef):
     def get_pos(self, objid: int) -> tuple[int | None, int, int]:
         self._location.current = None
         position = super().get_pos(objid)
-        stream, offset, generation = position
-        if stream is None and type(objid) is int:
-            self._location.current = (objid, offset, generation)
+        self._location.note(objid, position)
         return position
 
 

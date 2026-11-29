@@ -259,6 +259,7 @@ class _ContainerPDF(PDF):
 def open_container(
     stream: BufferedReader, *, password: str | None,
     document_type: type[_ContainerDocument] = _ContainerDocument,
+    pdf_type: type[_ContainerPDF] = _ContainerPDF,
 ) -> PDF:
     if (
         password is not None or type(stream) is not BufferedReader
@@ -269,7 +270,7 @@ def open_container(
         or any(logger.isEnabledFor(logging.DEBUG) for logger in _LOGGERS)
     ):
         return pdfplumber.open(stream, password=password)
-    return _ContainerPDF(stream, document_type=document_type)
+    return pdf_type(stream, document_type=document_type)
 
 
 def _extract_owned(path: str | Path, *, password: str | None = None) -> Document:

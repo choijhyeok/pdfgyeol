@@ -102,8 +102,13 @@ class NativeInterpreter(PDFPageInterpreter):
     """Dispatch bounded content streams to stock pdfminer operator handlers."""
 
     def execute(self, streams: Sequence[object]) -> None:
-        if (type(self) is not NativeInterpreter or _parse_content is None
-                or len(streams) != 1 or settings.STRICT
+        if type(self) is not NativeInterpreter:
+            super().execute(streams)
+            return
+        NativeInterpreter._execute_native(self, streams, _OPERATORS)
+
+    def _execute_native(self, streams: Sequence[object], operators: dict[str, _Operator]) -> None:
+        if (_parse_content is None or len(streams) != 1 or settings.STRICT
                 or any(logger.isEnabledFor(logging.DEBUG) for logger in _LOGGERS)):
             super().execute(streams)
             return
@@ -119,7 +124,7 @@ class NativeInterpreter(PDFPageInterpreter):
         # initially empty stack stays empty if every arity matches, including
         # zero-arity color handlers that pop their own operands.
         if _prepare_dispatch is not None and not self.argstack:
-            dispatch = _prepare_dispatch(data, LIT, KWD, self, _OPERATORS)
+            dispatch = _prepare_dispatch(data, LIT, KWD, self, operators)
             if dispatch is not None:
                 self.stream_ids.clear()
                 self.stream_ids.add(stream.objid)
@@ -137,7 +142,7 @@ class NativeInterpreter(PDFPageInterpreter):
         # Match PDFPageInterpreter.execute's tolerant operator dispatch semantics.
         # In particular, unknown operators leave the existing operand stack intact.
         for operands, name in ops:
-            operator = _OPERATORS.get(name) if name is not None else None
+            operator = operators.get(name) if name is not None else None
             if operator is None:
                 self.argstack.extend(operands)
                 continue

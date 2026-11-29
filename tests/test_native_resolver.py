@@ -17,7 +17,7 @@ from test_native_container import _stream, make_pdf
 pytest.importorskip("pdfgyeol._native")
 
 
-def make_resource_pdf(path, *, compressed, flate_inner=False):
+def make_resource_pdf(path, *, compressed, flate_inner=False, classic=False):
     pdf = bytearray(b"%PDF-1.5\n")
     positions = {0: (0, 0, 65535)}
 
@@ -65,6 +65,15 @@ def make_resource_pdf(path, *, compressed, flate_inner=False):
     append(15, b"3")
     append(16, b"<< /Font << /F1 4 2 R >> /XObject << /Same 6 0 R /NoLocal 8 0 R >> >>")
     xref = len(pdf)
+    if classic:
+        assert not compressed
+        pdf.extend(b"xref\n0 17\n")
+        for i in range(17):
+            kind, offset, generation = positions.get(i, (0, 0, 0))
+            pdf.extend(b"%010d %05d %s \n" % (offset, generation, b"n" if kind else b"f"))
+        pdf.extend(b"trailer\n<< /Size 17 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+        path.write_bytes(pdf)
+        return
     positions[12] = (1, xref, 0)
     rows = [positions.get(i, (0, 0, 0)) for i in range(17)]
     data = b"".join(bytes((kind,)) + offset.to_bytes(4, "big") + generation.to_bytes(2, "big")
