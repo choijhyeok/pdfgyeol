@@ -6,7 +6,7 @@ use std::str;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use crate::{delimiter, nibble, white, Number, MAX_DEPTH};
+use crate::{delimiter, nibble, white, Number, MAX_DEPTH, PDFMINER_BUFFER_BYTES};
 
 const MAX_XREF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RANGES: usize = 256;
@@ -178,6 +178,7 @@ enum Value<'a> {
 #[derive(Clone, Copy)]
 struct Member<'a> {
     data: &'a [u8],
+    end: usize,
     budget: usize,
 }
 
@@ -274,7 +275,7 @@ impl<'a> Member<'a> {
             self.data = rest;
             match byte {
                 b'\\' => {
-                    bytes.push(self.escape()?);
+                    bytes.extend(self.escape()?);
                     continue;
                 }
                 b'(' => depth += 1,
@@ -291,16 +292,16 @@ impl<'a> Member<'a> {
         None
     }
 
-    fn escape(&mut self) -> Option<u8> {
+    fn escape(&mut self) -> Option<Option<u8>> {
         let (&byte, rest) = self.data.split_first()?;
         self.data = rest;
         match byte {
-            b'b' => Some(8),
-            b't' => Some(b'\t'),
-            b'n' => Some(b'\n'),
-            b'f' => Some(12),
-            b'r' => Some(b'\r'),
-            b'(' | b')' | b'\\' => Some(byte),
+            b'b' => Some(Some(8)),
+            b't' => Some(Some(b'\t')),
+            b'n' => Some(Some(b'\n')),
+            b'f' => Some(Some(12)),
+            b'r' => Some(Some(b'\r')),
+            b'(' | b')' | b'\\' => Some(Some(byte)),
             b'0'..=b'7' => {
                 let mut code = u16::from(byte - b'0');
                 for _ in 0..2 {
@@ -310,10 +311,19 @@ impl<'a> Member<'a> {
                     code = 8 * code + u16::from(digit - b'0');
                     self.data = rest;
                 }
-                u8::try_from(code).ok()
+                Some(Some(u8::try_from(code).ok()?))
             }
-            // Escaped line endings can depend on stock's stream-buffer
-            // boundaries. Keep those with its object stream parser.
+            b'\n' => Some(None),
+            b'\r' => {
+                // Stock only consumes the LF when the next byte is in
+                // this PDFStreamParser buffer. Use the stream-relative
+                // position, including the ObjStm header and prior members.
+                let next = self.end - self.data.len();
+                if next % PDFMINER_BUFFER_BYTES != 0 && self.data.first() == Some(&b'\n') {
+                    self.data = &self.data[1..];
+                }
+                Some(None)
+            }
             _ => None,
         }
     }
@@ -445,6 +455,7 @@ impl ObjectStream {
         }
         let mut parser = Member {
             data: &bytes[start..end],
+            end,
             budget: MAX_VALUE_TOKENS,
         };
         let Some(value) = parser.value(0) else {

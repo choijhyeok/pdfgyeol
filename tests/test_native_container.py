@@ -8,6 +8,7 @@ import pdfplumber
 import pytest
 from pdfminer.pdfdocument import PDFDocument, PDFXRefStream
 from pdfminer.pdfexceptions import PDFKeyError
+from pdfminer.pdfparser import PDFStreamParser
 from pdfminer.pdftypes import PDFObjRef, PDFStream
 from pdfminer.psparser import KWD, LIT
 
@@ -34,9 +35,10 @@ def make_pdf(path, revision=None):
             (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
             (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]"
              b" /Resources << /Font << /F1 4 2 R >> >> /Contents 9 0 R >>"),
-            (6, b"<< /Value (garden\\040bed) /Link 7 0 R /Alias 7 0 R /Null null >>"),
+            (6, b"<< /Value (garden" + bytes([92, 13, 10]) +
+             b"\\040bed) /Link 7 0 R /Alias 7 0 R /Null null >>"),
             (7, b"<< /Fields [42 true false -0.0 <4142F> /Named] >>"),
-            (8, b"<< /Label (garden" + bytes([92, 10]) + b"plot) >>"),
+            (8, b"<< /#4Cabel (gardenplot) >>"),
         ]
         header = bytearray()
         bodies = bytearray()
@@ -149,6 +151,20 @@ def test_lookup_width_defaults_and_sparse_ranges():
     for key in (4, 5, 30):
         assert plan.position(key) == stock.get_pos(key)
     assert plan.position(6) is None
+
+
+@pytest.mark.parametrize("newline_at", [4095, 4096, 4097])
+def test_member_continuation_matches_original_stream_buffer(newline_at):
+    header = b"1 0 "
+    body = b"(" + b"x" * (newline_at - len(header) - 3) + bytes([92, 13, 10]) + b"end)"
+    data = header + body
+    stock = PDFStreamParser(data)
+    stock.nextobject()
+    stock.nextobject()
+    _, value = stock.nextobject()
+    plan = native.index_object_stream(data, 1, len(header))
+    assert plan is not None
+    assert plan.member(0, 1, LIT, KWD, lambda oid: oid) == (value,)
 
 
 def test_custom_instance_lookup_and_filter_callbacks(tmp_path, monkeypatch):
