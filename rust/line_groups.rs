@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyTuple, PyType};
 
 const MAX_FRAGMENTS: usize = 262_144;
+const MAX_NEIGHBORS: usize = 1024;
 // Leave room for exact sums and differences of integer inputs.
 const MAX_COORDINATE: f64 = (1_u64 << 51) as f64;
 const MAX_BUCKET: f64 = (1_u64 << 62) as f64;
@@ -30,8 +31,36 @@ struct Row {
 pub(crate) struct LinePage {
     // Keep pointer keys valid for the lifetime of the prepared page.
     _fragments: Py<PyTuple>,
-    rows: HashMap<usize, Row>,
+    rows: Vec<Row>,
+    by_pointer: HashMap<usize, usize>,
     tolerance: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Bounds {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Bounds {
+    fn contains(self, x: f64, y: f64) -> bool {
+        self.left <= x && x <= self.right && self.top <= y && y <= self.bottom
+    }
+}
+
+fn bounds(box_: &Bound<'_, PyAny>, bbox_type: &Bound<'_, PyType>) -> Option<Bounds> {
+    if !box_.get_type().is(bbox_type) {
+        return None;
+    }
+    let py = box_.py();
+    Some(Bounds {
+        left: number(&box_.getattr(intern!(py, "x0")).ok()?)?,
+        top: number(&box_.getattr(intern!(py, "top")).ok()?)?,
+        right: number(&box_.getattr(intern!(py, "x1")).ok()?)?,
+        bottom: number(&box_.getattr(intern!(py, "bottom")).ok()?)?,
+    })
 }
 
 fn number(value: &Bound<'_, PyAny>) -> Option<f64> {
@@ -112,7 +141,8 @@ pub(crate) fn prepare_line_page(
         return Ok(None);
     }
     let (fragment_type, bbox_type, style_type) = types;
-    let mut rows = HashMap::with_capacity(fragments.len());
+    let mut rows = Vec::with_capacity(fragments.len());
+    let mut by_pointer = HashMap::with_capacity(fragments.len());
     for fragment in fragments.iter_borrowed() {
         if !fragment.get_type().is(&fragment_type) {
             return Ok(None);
@@ -128,16 +158,31 @@ pub(crate) fn prepare_line_page(
             }
             Err(error) => return Err(error),
         };
-        rows.insert(fragment.as_ptr() as usize, row);
+        by_pointer.insert(fragment.as_ptr() as usize, rows.len());
+        rows.push(row);
     }
     Ok(Some(LinePage {
         _fragments: fragments.clone().unbind(),
         rows,
+        by_pointer,
         tolerance,
     }))
 }
 
 impl LinePage {
+    fn row(&self, pointer: usize) -> Option<&Row> {
+        self.by_pointer
+            .get(&pointer)
+            .map(|&index| &self.rows[index])
+    }
+
+    fn in_cells<'a>(&'a self, cells: &'a [Bounds]) -> impl Iterator<Item = (usize, &'a Row)> + 'a {
+        self.rows.iter().enumerate().filter(move |(_, row)| {
+            let x = (row.left + row.right) / 2.0;
+            cells.iter().any(|cell| cell.contains(x, row.center))
+        })
+    }
+
     fn select(&self, subset: &Bound<'_, PyAny>) -> Option<Vec<&Row>> {
         if let Ok(subset) = subset.cast_exact::<PyList>() {
             if subset.len() > MAX_FRAGMENTS {
@@ -145,7 +190,7 @@ impl LinePage {
             }
             subset
                 .iter()
-                .map(|item| self.rows.get(&(item.as_ptr() as usize)))
+                .map(|item| self.row(item.as_ptr() as usize))
                 .collect()
         } else {
             let subset = subset.cast_exact::<PyTuple>().ok()?;
@@ -154,7 +199,7 @@ impl LinePage {
             }
             subset
                 .iter_borrowed()
-                .map(|item| self.rows.get(&(item.as_ptr() as usize)))
+                .map(|item| self.row(item.as_ptr() as usize))
                 .collect()
         }
     }
@@ -162,6 +207,44 @@ impl LinePage {
 
 #[pymethods]
 impl LinePage {
+    fn label_groups(
+        &self,
+        label: &Bound<'_, PyAny>,
+        bbox_type: &Bound<'_, PyType>,
+    ) -> Option<GroupIndices> {
+        let cell = bounds(label, bbox_type)?;
+        let (indices, selected): (Vec<_>, Vec<_>) =
+            self.in_cells(std::slice::from_ref(&cell)).unzip();
+        let mut groups = group_indices(&selected, self.tolerance);
+        for index in groups.iter_mut().flatten() {
+            *index = indices[*index];
+        }
+        Some(groups)
+    }
+
+    fn neighbor_indices(
+        &self,
+        band: &Bound<'_, PyList>,
+        label: &Bound<'_, PyAny>,
+        bbox_type: &Bound<'_, PyType>,
+    ) -> Option<Vec<usize>> {
+        if band.len() > MAX_NEIGHBORS {
+            return None;
+        }
+        let label = bounds(label, bbox_type)?;
+        let mut cells = Vec::with_capacity(band.len());
+        for cell in band.iter() {
+            let cell = bounds(&cell, bbox_type)?;
+            if cell != label {
+                cells.push(cell);
+            }
+        }
+        if cells.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(self.in_cells(&cells).map(|(index, _)| index).collect())
+    }
+
     fn groups(&self, subset: &Bound<'_, PyAny>) -> Option<GroupIndices> {
         let selected = self.select(subset)?;
         Some(group_indices(&selected, self.tolerance))

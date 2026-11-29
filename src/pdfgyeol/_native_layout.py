@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from . import api, layout
 from ._page_form import _extract_page_form
 from .layout_models import LayoutConfig, PageLayout
-from .models import BBox, Page, TextFragment, TextStyle
+from .models import BBox, Page, TextFragment, TextStyle, _BBOX_VALUE_EQUAL
 
 if TYPE_CHECKING:
     from ._native import LinePage
@@ -24,6 +24,8 @@ except ImportError:
     _prepare_line_page = None
 else:
     _prepare_line_page = prepare_line_page
+
+_select_cells = True
 
 
 def _plain_slots(cls: type, *fields: str) -> bool:
@@ -84,10 +86,27 @@ class _Groups:
                   config: LayoutConfig) -> list[list[TextFragment]]:
         stock = layout._line_groups
         if (fragments is not self.fragments or layout._center_in is not layout._PYTHON_CENTER_IN
-                or type(label) is not BBox or not self._current(config)
-                or not all(type(value) in (int, float) for value in (label.x0, label.top, label.x1, label.bottom))):
+                or type(label) is not BBox or not self._current(config)):
             return stock((fragment for fragment in fragments if layout._center_in(label, fragment)), config)
-        return self._project([fragment for fragment in fragments if layout._center_in(label, fragment)], config)
+        if _select_cells:
+            groups = self.prepared.label_groups(label, BBox)
+            if groups is not None:
+                return [[fragments[index] for index in group] for group in groups]
+        elif all(type(value) in (int, float) for value in (label.x0, label.top, label.x1, label.bottom)):
+            return self._project([fragment for fragment in fragments if layout._center_in(label, fragment)], config)
+        return stock((fragment for fragment in fragments if layout._center_in(label, fragment)), config)
+
+    def for_neighbors(self, band: list[BBox], label: BBox, fragments: tuple[TextFragment, ...],
+                      config: LayoutConfig) -> list[TextFragment]:
+        if (_select_cells and type(band) is list and fragments is self.fragments
+                and layout._center_in is layout._PYTHON_CENTER_IN
+                and BBox.__eq__ is _BBOX_VALUE_EQUAL and BBox.__ne__ is object.__ne__
+                and self._current(config)):
+            indices = self.prepared.neighbor_indices(band, label, BBox)
+            if indices is not None:
+                return [fragments[index] for index in indices]
+        return [fragment for fragment in fragments
+                if any(layout._center_in(box, fragment) for box in band if box != label)]
 
     def _project(self, items: list[TextFragment] | tuple[TextFragment, ...],
                  config: LayoutConfig) -> list[list[TextFragment]]:

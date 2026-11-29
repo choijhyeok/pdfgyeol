@@ -29,6 +29,9 @@ class BBox:
     bottom: float
 
 
+_BBOX_VALUE_EQUAL = BBox.__eq__
+
+
 class PageKind(str, Enum):
     TEXT = "text"
     IMAGE_ONLY = "image_only"

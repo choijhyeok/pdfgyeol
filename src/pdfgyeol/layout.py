@@ -80,6 +80,9 @@ class _LineGrouper(Protocol):
     def for_label(self, label: BBox, fragments: tuple[TextFragment, ...],
                   config: LayoutConfig) -> list[list[TextFragment]]: ...
 
+    def for_neighbors(self, band: list[BBox], label: BBox, fragments: tuple[TextFragment, ...],
+                      config: LayoutConfig) -> list[TextFragment]: ...
+
 
 _PrepareGroups = Callable[[Page, LayoutConfig], _LineGrouper | None]
 _PYTHON_LINE_GROUPS = _line_groups
@@ -176,7 +179,8 @@ def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
             continue
         starts = [min(f.bbox.top for f in group) for group in groups]
         # Every label must have neighboring text at the same height.
-        neighbors = [f for f in fragments if any(_center_in(b, f) for b in band if b != label)]
+        neighbors = ([f for f in fragments if any(_center_in(b, f) for b in band if b != label)]
+                     if group_lines is None else group_lines.for_neighbors(band, label, fragments, config))
         if sum(any(abs(f.bbox.top - y) <= config.line_tolerance for f in neighbors) for y in starts) < len(starts) * .8:
             result.extend(band)
             continue

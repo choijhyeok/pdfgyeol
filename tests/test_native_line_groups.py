@@ -164,3 +164,71 @@ def test_existing_table_subsets_use_the_same_prepared_page(tmp_path, monkeypatch
         assert plan is prepared[0]
         got = [[items[i] for i in group] for group in indices]
         assert got == layout._line_groups(items, LayoutConfig())
+
+
+def test_cell_queries_keep_boundary_positions_duplicates_and_value_equality():
+    first = text("first", 0, 0, 0, 0, 0)
+    right = text("right", 1, 10, 10, 10, 10)
+    label_only = text("label only", 2, 5, 2, 5, 2)
+    fragments = (right, first, right, label_only)
+    same_label, label = BBox(0, 0, 5, 2), BBox(0, 0, 5, 2)
+    neighbors = [same_label, label, BBox(0, 0, 0, 0), BBox(6, 5, 10, 10), BBox(9, 9, 11, 11)]
+    kernel = prepare(fragments)
+    assert kernel.label_groups(label, BBox) == [[1, 3]]
+    assert kernel.neighbor_indices(neighbors, label, BBox) == [0, 1, 2]
+    assert kernel.neighbor_indices([same_label, label], label, BBox) == []
+    assert kernel.neighbor_indices([BBox(0, 0, float("inf"), 4)], label, BBox) is None
+
+
+def test_cell_refinement_consumes_both_native_queries(monkeypatch):
+    label, body = BBox(0, 0, 15, 90), BBox(15, 0, 150, 90)
+    fragments = tuple(fragment for i, y in enumerate((15, 45, 75)) for fragment in (
+        text(f"label{i}", i * 2, 8, y, 10, y + 2), text(f"body{i}", i * 2 + 1, 30, y, 45, y + 2),
+    ))
+    config = LayoutConfig()
+    expected = layout._split_unruled_rows([label, body], fragments, config)
+    assert len(expected[0]) == 6
+    group_lines = _native_layout._Groups(prepare(fragments), fragments, config.line_tolerance)
+    calls = []
+    select_label, select_neighbors = native.LinePage.label_groups, native.LinePage.neighbor_indices
+
+    def labels(self, *args):
+        calls.append("label")
+        return select_label(self, *args)
+
+    def neighbors(self, *args):
+        calls.append("neighbors")
+        return select_neighbors(self, *args)
+
+    monkeypatch.setattr(native.LinePage, "label_groups", labels)
+    monkeypatch.setattr(native.LinePage, "neighbor_indices", neighbors)
+    assert layout._split_unruled_rows([label, body], fragments, config, group_lines) == expected
+    assert calls == ["label", "neighbors"]
+
+
+def test_cells_use_replaced_equality_and_accessors_in_original_order(monkeypatch):
+    fragments = (text("neighbor", 0, 18, 5, 20, 7), text("label", 1, 1, 3, 2, 4))
+    config = LayoutConfig()
+    label = BBox(0, 0, 10, 10)
+    events = []
+    current = BBox.__eq__
+
+    class ObservedBox(BBox):
+        def __getattribute__(self, name):
+            if name == "top":
+                events.append("top")
+            return super().__getattribute__(name)
+
+    def equality(lhs, rhs):
+        events.append("eq")
+        return current(lhs, rhs)
+
+    observed = ObservedBox(10, 0, 30, 10)
+    groups = _native_layout._Groups(prepare(fragments), fragments, config.line_tolerance)
+    monkeypatch.setattr(BBox, "__eq__", equality)
+    band = [label, observed]
+    selected = [f for f in fragments if any(layout._center_in(b, f) for b in band if b != label)]
+    expected = events[:]
+    events.clear()
+    assert groups.for_neighbors(band, label, fragments, config) == selected
+    assert events == expected
