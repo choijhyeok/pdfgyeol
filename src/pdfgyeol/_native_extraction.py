@@ -19,7 +19,7 @@ from pdfminer.utils import Matrix, PathSegment, Point, Rect
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
 if TYPE_CHECKING:
-    from ._native import ContentDispatch
+    from ._native import ContentDispatch, GlyphBatch
 
 _parse_content: Callable[
     [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any]],
@@ -261,40 +261,15 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
         fontsize: float, scaling: float, charspace: float, wordspace: float,
         rise: float, dxscale: float, ncs: PDFColorSpace, graphicstate: PDFGraphicState,
     ) -> Point:
-        plan = None
-        if (_horizontal_glyphs is not None and type(font) in _HORIZONTAL_FONTS
-                and type(font.fontname) is str
-                and not settings.STRICT
-                and not any(logger.isEnabledFor(logging.DEBUG) for logger in _TEXT_LOGGERS)):
-            if (_identity_cached_glyphs is not None and type(font) is PDFCIDFont
-                    and type(font.cmap) is IdentityCMap):
-                cached_glyphs = self._font_glyphs.get(font)
-                if cached_glyphs:
-                    try:
-                        plan = _identity_cached_glyphs(
-                            seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace, wordspace,
-                            rise, dxscale, font.get_descent(),
-                        )
-                    except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
-                        pass
-            if plan is None:
-                try:
-                    items = self._prepare_text(seq, font)
-                    if items:
-                        plan = _horizontal_glyphs(
-                            items, matrix, pos, fontsize, scaling, charspace, wordspace,
-                            rise, dxscale, font.get_descent(),
-                        )
-                except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
-                    # Preserve malformed-font errors and their order in stock rendering.
-                    pass
+        plan = self._horizontal_plan(
+            seq, matrix, pos, font, fontsize, scaling, charspace, wordspace, rise, dxscale,
+        )
         if plan is None:
             return super().render_string_horizontal(
                 seq, matrix, pos, font, fontsize, scaling, charspace, wordspace,
                 rise, dxscale, ncs, graphicstate,
             )
-
-        x, upright, glyphs = plan
+        x, upright, glyphs = cast(_TextPlan, plan)
         a, b, c, d, _, _ = matrix
         # Populate the same LTChar fields as pdfminer after the complete run
         # has been accepted. Extend the device only after preparing all items.
@@ -316,3 +291,57 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
             rendered.append(char)
         self.cur_item.extend(rendered)
         return x, pos[1]
+
+    def _horizontal_plan(
+        self, seq: PDFTextSeq, matrix: Matrix, pos: Point, font: PDFFont,
+        fontsize: float, scaling: float, charspace: float, wordspace: float, rise: float, dxscale: float,
+        target: "tuple[GlyphBatch, PDFColorSpace, PDFGraphicState] | None" = None,
+    ) -> _TextPlan | float | None:
+        # Both destinations use the same font callbacks, cache and retry order.
+        # A direct decline has not added anything to its batch.
+        plan: _TextPlan | float | None = None
+        if (_horizontal_glyphs is not None and type(font) in _HORIZONTAL_FONTS
+                and type(font.fontname) is str
+                and not settings.STRICT
+                and not any(logger.isEnabledFor(logging.DEBUG) for logger in _TEXT_LOGGERS)):
+            if (_identity_cached_glyphs is not None and type(font) is PDFCIDFont
+                    and type(font.cmap) is IdentityCMap):
+                cached_glyphs = self._font_glyphs.get(font)
+                if cached_glyphs:
+                    try:
+                        descent = font.get_descent()
+                        if target is None:
+                            plan = _identity_cached_glyphs(
+                                seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace, wordspace,
+                                rise, dxscale, descent,
+                            )
+                        else:
+                            batch, ncs, state = target
+                            plan = batch.add_cached(
+                                seq, cached_glyphs, matrix, pos,
+                                (fontsize, scaling, charspace, wordspace, rise, dxscale, descent),
+                                (font.fontname, state, ncs, self.cur_mcid, self.cur_tag),
+                            )
+                    except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
+                        pass
+            if plan is None:
+                try:
+                    items = self._prepare_text(seq, font)
+                    if items:
+                        descent = font.get_descent()
+                        if target is None:
+                            plan = _horizontal_glyphs(
+                                items, matrix, pos, fontsize, scaling, charspace, wordspace,
+                                rise, dxscale, descent,
+                            )
+                        else:
+                            batch, ncs, state = target
+                            plan = batch.add(
+                                items, matrix, pos,
+                                (fontsize, scaling, charspace, wordspace, rise, dxscale, descent),
+                                (font.fontname, state, ncs, self.cur_mcid, self.cur_tag),
+                            )
+                except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
+                    # Preserve malformed-font errors and their order in stock rendering.
+                    pass
+        return plan

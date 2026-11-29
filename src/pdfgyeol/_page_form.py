@@ -144,6 +144,7 @@ class _PageTreePage(_NativePage):
 
 
 class _PageTreePDF(_ContainerPDF):
+    _page_type: type[_PageTreePage] = _PageTreePage
     _started_tree = False
     _using_tree = False
 
@@ -167,7 +168,7 @@ class _PageTreePDF(_ContainerPDF):
         for number, page in enumerate(self._iterate_pages(doc, start), 1):
             if self.pages_to_parse is not None and number not in self.pages_to_parse:
                 continue
-            leaf = _PageTreePage(self, page, page_number=number, initial_doctop=doctop)
+            leaf = self._page_type(self, page, page_number=number, initial_doctop=doctop)
             self._pages.append(leaf)
             doctop += leaf.height
         return self._pages
@@ -224,10 +225,12 @@ class _PageTreePDF(_ContainerPDF):
                     pass
 
 
-def _open_page_form(stream: BufferedReader, *, password: str | None) -> PDF:
+def _open_page_form(
+    stream: BufferedReader, *, password: str | None, pdf_type: type[_PageTreePDF] = _PageTreePDF,
+) -> PDF:
     if _new_tree is None or _execute_xobject is None:
         return _open_resolver(stream, password=password)
-    return open_container(stream, password=password, document_type=_PageDocument, pdf_type=_PageTreePDF)
+    return open_container(stream, password=password, document_type=_PageDocument, pdf_type=pdf_type)
 
 
 def _extract_page_form(path: str | Path, *, password: str | None = None) -> Document:

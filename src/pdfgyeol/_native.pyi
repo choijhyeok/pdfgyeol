@@ -3,6 +3,29 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+class GlyphBatch:
+    def __len__(self) -> int: ...
+    def appendable(self) -> bool: ...
+    def runs(self) -> int: ...
+    def add(
+        self, items: list[Any], matrix: tuple[float, ...], pos: tuple[float, float],
+        metrics: tuple[float, float, float, float, float, float, float],
+        source: tuple[str, object, object, object, object],
+    ) -> float | None: ...
+    def add_cached(
+        self, seq: object, cache: dict[int, tuple[float, str, bool]],
+        matrix: tuple[float, ...], pos: tuple[float, float],
+        metrics: tuple[float, float, float, float, float, float, float],
+        source: tuple[str, object, object, object, object],
+    ) -> float | None: ...
+    def tag_last(self, mcid: object, tag: object) -> None: ...
+    def assemble(
+        self, page_id: str, number: int, first_index: int,
+        geometry: tuple[float, float, float, float, float],
+        constructors: tuple[type[BBox], type[TextStyle], type[TextFragment], type[PatternColor]],
+    ) -> list[TextFragment] | None: ...
+    def materialize(self, cls: type[LTChar]) -> list[LTChar]: ...
+
 class PageTree:
     def __init__(self, root: object, catalog: dict[str, Any], page_class: type,
                  branch_type: object, leaf_type: object) -> None: ...

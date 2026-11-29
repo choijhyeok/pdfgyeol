@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 mod container;
+mod direct_glyphs;
 mod glyphs;
 mod lines;
 mod pages;
@@ -545,6 +546,7 @@ fn prepare_dispatch(
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<pages::PageTree>()?;
+    module.add_class::<direct_glyphs::GlyphBatch>()?;
     module.add_function(wrap_pyfunction!(pages::execute_xobject, module)?)?;
     module.add_class::<container::BinaryXRef>()?;
     module.add_class::<container::ObjectStream>()?;

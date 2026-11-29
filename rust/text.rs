@@ -83,6 +83,18 @@ impl<'py> Item<'py> {
 
 type TextPlan<'py> = Option<(f64, bool, Bound<'py, PyList>)>;
 
+pub(crate) struct Glyph<'py> {
+    pub(crate) text: Bound<'py, PyString>,
+    pub(crate) tx: f64,
+    pub(crate) ty: f64,
+    pub(crate) advance: f64,
+    pub(crate) bbox: (f64, f64, f64, f64),
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+pub(crate) type TextMetrics = (f64, f64, f64, f64, f64, f64, f64);
+
 /// Lay out one horizontal text-show operation without mutating its device.
 /// Items are either (glyph width, Unicode text, word-space flag) or TJ offsets.
 #[pyfunction]
@@ -100,6 +112,23 @@ pub fn horizontal_glyphs<'py>(
     dxscale: f64,
     descent: f64,
 ) -> PyResult<TextPlan<'py>> {
+    let glyphs = PyList::empty(py);
+    let metrics = (
+        fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
+    );
+    let end = position_items(items, matrix, pos, metrics, |g| {
+        glyphs.append((g.text, g.tx, g.ty, g.advance, g.bbox, g.width, g.height))
+    })?;
+    Ok(end.map(|(x, upright)| (x, upright, glyphs)))
+}
+
+pub(crate) fn position_items<'py>(
+    items: &Bound<'py, PyList>,
+    matrix: &Bound<'py, PyTuple>,
+    pos: &Bound<'py, PyTuple>,
+    metrics: TextMetrics,
+    emit: impl FnMut(Glyph<'py>) -> PyResult<()>,
+) -> PyResult<Option<(f64, bool)>> {
     if items.is_empty() || items.len() > MAX_RUN_ITEMS {
         return Ok(None);
     }
@@ -107,9 +136,7 @@ pub fn horizontal_glyphs<'py>(
         Ok(glyph) => Item::glyph(glyph).map(Some),
         Err(_) => Ok(Item::offset(&item)),
     });
-    layout(
-        py, items, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
-    )
+    position(items, matrix, pos, metrics, emit)
 }
 
 /// Decode exact two-byte IdentityCMap tokens with existing page-local metrics.
@@ -130,6 +157,27 @@ pub fn identity_cached_glyphs<'py>(
     dxscale: f64,
     descent: f64,
 ) -> PyResult<TextPlan<'py>> {
+    // Leave the result list unallocated on a cold first token.
+    let mut glyphs = None;
+    let metrics = (
+        fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
+    );
+    let end = position_cached(seq, cache, matrix, pos, metrics, |g| {
+        glyphs
+            .get_or_insert_with(|| PyList::empty(py))
+            .append((g.text, g.tx, g.ty, g.advance, g.bbox, g.width, g.height))
+    })?;
+    Ok(end.map(|(x, upright)| (x, upright, glyphs.unwrap_or_else(|| PyList::empty(py)))))
+}
+
+pub(crate) fn position_cached<'py>(
+    seq: &Bound<'py, PyAny>,
+    cache: &Bound<'py, PyDict>,
+    matrix: &Bound<'py, PyTuple>,
+    pos: &Bound<'py, PyTuple>,
+    metrics: TextMetrics,
+    emit: impl FnMut(Glyph<'py>) -> PyResult<()>,
+) -> PyResult<Option<(f64, bool)>> {
     let Ok(seq) = seq.cast_exact::<PyList>() else {
         return Ok(None);
     };
@@ -167,25 +215,16 @@ pub fn identity_cached_glyphs<'py>(
         return Ok(None);
     };
     let items = std::iter::once(Ok(Some(first))).chain(items);
-    layout(
-        py, items, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
-    )
+    position(items, matrix, pos, metrics, emit)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout<'py>(
-    py: Python<'py>,
+fn position<'py>(
     items: impl Iterator<Item = PyResult<Option<Item<'py>>>>,
     matrix: &Bound<'py, PyTuple>,
     pos: &Bound<'py, PyTuple>,
-    fontsize: f64,
-    scaling: f64,
-    charspace: f64,
-    wordspace: f64,
-    rise: f64,
-    dxscale: f64,
-    descent: f64,
-) -> PyResult<TextPlan<'py>> {
+    (fontsize, scaling, charspace, wordspace, rise, dxscale, descent): TextMetrics,
+    mut emit: impl FnMut(Glyph<'py>) -> PyResult<()>,
+) -> PyResult<Option<(f64, bool)>> {
     if ![
         fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
     ]
@@ -219,7 +258,6 @@ fn layout<'py>(
     let mut x = start_x.value;
     let mut integer_x = start_x.integer;
     let mut needs_spacing = false;
-    let glyphs = PyList::empty(py);
     for item in items {
         let Some(item) = item? else {
             return Ok(None);
@@ -270,7 +308,15 @@ fn layout<'py>(
             if !width.is_finite() || !height.is_finite() {
                 return Ok(None);
             }
-            glyphs.append((text, tx, ty, advance, (x0, y0, x1, y1), width, height))?;
+            emit(Glyph {
+                text,
+                tx,
+                ty,
+                advance,
+                bbox: (x0, y0, x1, y1),
+                width,
+                height,
+            })?;
             x += advance;
             if space && wordspace != 0.0 {
                 x += wordspace;
@@ -284,5 +330,5 @@ fn layout<'py>(
             return Ok(None);
         }
     }
-    Ok(Some((x, upright, glyphs)))
+    Ok(Some((x, upright)))
 }

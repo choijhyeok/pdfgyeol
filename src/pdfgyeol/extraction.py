@@ -5,7 +5,7 @@ from hashlib import sha256
 from importlib.metadata import version
 from io import BufferedReader
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from unicodedata import normalize
 
 import pdfplumber
@@ -20,6 +20,10 @@ from .models import (
     BBox, Color, Document, ImageEvidence, Page, PageKind, PathSegment, PatternColor,
     TextFragment, TextStyle, VectorEvidence, VectorKind,
 )
+
+if TYPE_CHECKING:
+    from ._native import GlyphBatch
+    from ._native_extraction import NativePageAggregator
 
 _GLYPH_BATCH = 1024
 _LINE_BATCH = 1024
@@ -126,6 +130,7 @@ class _NativePage(_ExtractionPage):
 
     def _source_objects(
         self, page_id: str, origin: tuple[float, float],
+        glyph_batch: "type[GlyphBatch] | None" = None,
     ) -> tuple[tuple[TextFragment, ...], dict[str, list[dict[str, Any]]], list[VectorEvidence]] | None:
         if (settings.STRICT or self.pdf.laparams is not None
                 or self.pdf.unicode_norm is not None or hasattr(self, "_objects")):
@@ -140,6 +145,10 @@ class _NativePage(_ExtractionPage):
         remaining = []
         fragments: list[TextFragment] = []
         batch: list[LTChar] = []
+        objects: dict[str, list[dict[str, Any]]] = {}
+
+        def project(char: dict[str, Any]) -> None:
+            fragments.append(_fragment(char, page_id, self.page_number, len(fragments), origin))
 
         def flush() -> bool:
             try:
@@ -147,10 +156,14 @@ class _NativePage(_ExtractionPage):
                     batch, page_id, self.page_number, len(fragments), geometry, constructors,
                 )
             except (AttributeError, TypeError, OverflowError):
-                return False
+                records = None
             if records is None:
-                return False
-            fragments.extend(records)
+                if glyph_batch is None:
+                    return False
+                for char in batch:
+                    project(self.process_object(char))
+            else:
+                fragments.extend(records)
             batch.clear()
             return True
 
@@ -159,8 +172,32 @@ class _NativePage(_ExtractionPage):
                 batch.append(item)
                 if len(batch) == _GLYPH_BATCH and not flush():
                     return None
+            elif glyph_batch is not None and isinstance(item, glyph_batch):
+                if batch:
+                    flush()
+                records = item.assemble(page_id, self.page_number, len(fragments), geometry, constructors)
+                if records is None:
+                    for char in item.materialize(LTChar):
+                        project(self.process_object(char))
+                else:
+                    fragments.extend(records)
             elif isinstance(item, LTChar):
-                return None
+                if glyph_batch is None:
+                    return None
+                if batch:
+                    flush()
+                project(self.process_object(item))
+            elif glyph_batch is not None and type(item) is not LTLine:
+                # In the mixed walk never replay previous fragments even if a
+                # custom projection classifies this leaf as another char.
+                obj = self.process_object(item)
+                kind = obj["object_type"]
+                if kind == "char":
+                    if batch:
+                        flush()
+                    project(obj)
+                elif kind != "anno":
+                    objects.setdefault(kind, []).append(obj)
             else:
                 remaining.append(item)
         if batch and not flush():
@@ -169,7 +206,6 @@ class _NativePage(_ExtractionPage):
         # Delay stock object projection until every glyph batch was accepted.
         # An unsupported glyph replays the page through the existing path.
         lines = self._source_lines(remaining, page_id, geometry)
-        objects: dict[str, list[dict[str, Any]]] = {}
         for item in remaining:
             if lines is not None and type(item) is LTLine:
                 continue
@@ -189,13 +225,16 @@ class _NativePage(_ExtractionPage):
             _NativePage._build_layout(self, NativeInterpreter)
         return self._layout
 
-    def _build_layout(self, interpreter_type: type[PDFPageInterpreter]) -> None:
+    def _build_layout(
+        self, interpreter_type: type[PDFPageInterpreter],
+        device_type: "type[NativePageAggregator] | None" = None,
+    ) -> None:
         # Match pdfplumber's Page.layout with the audited interpreter adapter.
         from pdfplumber.utils.exceptions import PdfminerException
 
         from ._native_extraction import NativePageAggregator
 
-        device = NativePageAggregator(
+        device = (device_type or NativePageAggregator)(
             self.pdf.rsrcmgr, pageno=self.page_number, laparams=self.pdf.laparams,
         )
         interpreter = interpreter_type(self.pdf.rsrcmgr, device)
@@ -251,6 +290,24 @@ def _layout_leaves(items: Sequence[LTItem]) -> Iterator[LTItem]:
             yield item
 
 
+def _fragment(
+    char: dict[str, Any], page_id: str, number: int, index: int, origin: tuple[float, float],
+) -> TextFragment:
+    return TextFragment(
+        id=f"{page_id}:c{index:08d}", page_id=page_id,
+        page_number=number, source_index=index, text=char["text"],
+        bbox=_bbox(char, origin),
+        style=TextStyle(
+            font_name=char["fontname"], size=float(char["size"]),
+            upright=bool(char["upright"]),
+            stroking_color=_color(char.get("stroking_color")),
+            non_stroking_color=_color(char.get("non_stroking_color")),
+        ),
+        source_matrix=tuple(float(value) for value in char["matrix"]),
+        advance=float(char["adv"]),
+    )
+
+
 def _extract_page(source: PDFPage, document_id: str) -> Page:
     number = source.page_number
     page_id = f"{document_id}:p{number:06d}"
@@ -258,19 +315,7 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
     native = source._source_objects(page_id, origin) if isinstance(source, _NativePage) else None
     if native is None:
         fragments = tuple(
-            TextFragment(
-                id=f"{page_id}:c{index:08d}", page_id=page_id,
-                page_number=number, source_index=index, text=char["text"],
-                bbox=_bbox(char, origin),
-                style=TextStyle(
-                    font_name=char["fontname"], size=float(char["size"]),
-                    upright=bool(char["upright"]),
-                    stroking_color=_color(char.get("stroking_color")),
-                    non_stroking_color=_color(char.get("non_stroking_color")),
-                ),
-                source_matrix=tuple(float(value) for value in char["matrix"]),
-                advance=float(char["adv"]),
-            )
+            _fragment(char, page_id, number, index, origin)
             for index, char in enumerate(source.chars)
         )
         objects = source.objects

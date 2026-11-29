@@ -4,13 +4,27 @@ use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 const MAX_BATCH: usize = 1024;
 type Constructor<'py> = Bound<'py, PyAny>;
-type Constructors<'py> = (
+pub(crate) type Constructors<'py> = (
     Constructor<'py>,
     Constructor<'py>,
     Constructor<'py>,
     Constructor<'py>,
 );
-type PageGeometry = (f64, f64, f64, f64, f64);
+pub(crate) type PageGeometry = (f64, f64, f64, f64, f64);
+
+pub(crate) fn project_bbox(
+    (media_x, media_top, height, origin_x, origin_y): PageGeometry,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let page_x = |x| if media_x == 0.0 { x } else { x + media_x };
+    let page_y = |y| (height - y) + media_top;
+    (
+        page_x(x0) - origin_x,
+        page_y(y1) - origin_y,
+        page_x(x1) - origin_x,
+        page_y(y0) - origin_y,
+    )
+}
 
 pub(crate) fn number<'py>(value: Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     if value.cast_exact::<PyFloat>().is_ok() {
@@ -124,7 +138,6 @@ pub fn assemble_glyphs<'py>(
         return Ok(None);
     }
     let prefix = page_id.to_str()?;
-    let (media_x, media_top, height, origin_x, origin_y) = geometry;
     let (bbox, style, fragment, pattern) = constructors;
     let result = PyList::empty(py);
     let mut stroke_color = None;
@@ -171,13 +184,9 @@ pub fn assemble_glyphs<'py>(
             return Ok(None);
         };
         // Match pdfplumber's projection and _bbox rebasing in that order.
-        let page_x = |x| if media_x == 0.0 { x } else { x + media_x };
-        let page_y = |y| (height - y) + media_top;
-        let bbox = bbox.call1((
-            page_x(x0.value()) - origin_x,
-            page_y(y1.value()) - origin_y,
-            page_x(x1.value()) - origin_x,
-            page_y(y0.value()) - origin_y,
+        let bbox = bbox.call1(project_bbox(
+            geometry,
+            (x0.value(), y0.value(), x1.value(), y1.value()),
         ))?;
         let state = glyph.getattr(intern!(py, "graphicstate"))?;
         let Some(stroke) = project_color(
