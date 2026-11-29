@@ -3,6 +3,16 @@ from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+def parse_indirect(
+    data: bytes,
+    objid: int,
+    factories: tuple[
+        object, Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any],
+        dict[Any, Any], type[Any], object,
+    ],
+    approved: Callable[[], bool],
+) -> tuple[object, bytes, int, int, int, int | None, bool] | None: ...
+
 def parse_content(
     data: bytes,
     literal: Callable[[str | bytes], Any],

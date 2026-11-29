@@ -7,6 +7,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 mod glyphs;
 mod lines;
+mod objects;
 mod text;
 mod vector;
 
@@ -545,6 +546,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ContentDispatch>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::parse_indirect, module)?)?;
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_glyphs, module)?)?;

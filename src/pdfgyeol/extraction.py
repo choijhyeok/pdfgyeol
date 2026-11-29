@@ -345,6 +345,10 @@ def extract_pdf(path: str | Path, *, password: str | None = None) -> Document:
             if native_available():
                 page_class = _NativePage
         with pdfplumber.open(stream, password=password) as pdf:
+            if page_class is _NativePage:
+                from ._pdf_objects import enable_object_reader
+
+                enable_object_reader(pdf.doc, stream)
             pages = []
             for source in pdf.pages:
                 if project_chars:
