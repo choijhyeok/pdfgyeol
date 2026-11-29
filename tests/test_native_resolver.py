@@ -2,13 +2,14 @@
 
 import subprocess
 import sys
+import zlib
 from collections import Counter
 
 import pytest
 from pdfminer.pdfdocument import PDFDocument, PDFXRefStream
 from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.pdftypes import PDFStream
-from pdfminer.psparser import LIT
+from pdfminer.psparser import KWD, LIT
 
 from pdfgyeol import _container, _resolver, parse_pdf
 from test_native_container import _stream, make_pdf
@@ -16,7 +17,7 @@ from test_native_container import _stream, make_pdf
 pytest.importorskip("pdfgyeol._native")
 
 
-def make_resource_pdf(path, *, compressed):
+def make_resource_pdf(path, *, compressed, flate_inner=False):
     pdf = bytearray(b"%PDF-1.5\n")
     positions = {0: (0, 0, 65535)}
 
@@ -49,7 +50,12 @@ def make_resource_pdf(path, *, compressed):
     append(4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", 2)
     append(5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
     append(6, form(b"/Resources 9 0 R", draw(b"Outer") + b"/Same Do\n" + draw(b"OuterAfter")))
-    append(7, form(b"", draw(b"Inner")))
+    inner = draw(b"Inner")
+    if flate_inner:
+        inner = zlib.compress(b"BT /F 10 Tf 10 20 Td (Inner) Tj ET ")
+        append(7, form(b"/Filter /FlateDecode /Resources << /Font << /F 4 2 R >> >>", inner))
+    else:
+        append(7, form(b"", inner))
     append(8, form(b"", draw(b"Inherited")))
     append(9, b"<< /Font << /F1 5 0 R >> /XObject << /Same 7 0 R >> >>")
     append(10, _stream(b"", draw(b"Page") + b"/Same Do\n" + draw(b"PageAfter") +
@@ -254,3 +260,55 @@ def test_live_file_read_override_declines_before_decode(tmp_path, monkeypatch):
     counts.clear()
     b = _resolver._extract_resolved(path)
     assert a == b and counts["read"] == prior > 0
+
+
+@pytest.mark.parametrize("hook", ["nextline", "fillbuf"])
+def test_live_parser_read_hooks_preserve_calls_and_cursor(tmp_path, monkeypatch, hook):
+    path = tmp_path / "forms.pdf"
+    make_resource_pdf(path, compressed=True, flate_inner=True)
+    records = []
+    for opener in (_container.open_container, _resolver._open_resolver):
+        with path.open("rb") as source, opener(source, password=None) as pdf:
+            parser = pdf.doc._parser
+            original = getattr(parser, hook)
+            calls = []
+
+            def tracked(*args, **kwargs):
+                calls.append(hook)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(parser, hook, tracked)
+            assert 7 not in pdf.doc._cached_objs
+            form = pdf.doc.getobj(7)
+            assert form is pdf.doc.getobj(7)
+            records.append((len(calls), source.tell(), parser.bufpos, parser.charpos,
+                            parser._curtokenpos, parser.buf, form.rawdata))
+    assert records[0] == records[1] and records[1][0] > 0
+
+
+def test_fallback_stream_keeps_stock_raw_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "forms.pdf"
+    make_resource_pdf(path, compressed=True, flate_inner=True)
+    values = []
+    for opener in (_container.open_container, _resolver._open_resolver):
+        with path.open("rb") as source, opener(source, password=None) as pdf:
+            monkeypatch.setattr(pdf.doc._parser, "fallback", True)
+            form = pdf.doc.getobj(7)
+            assert form["Length"] == 39
+            assert len(form.rawdata) == 40
+            values.append((form.rawdata, form.get_data()))
+    assert values[0] == values[1]
+
+
+def test_endobj_delimiter_must_be_inside_window():
+    decode = _resolver._decode_direct
+    ordinary = b"4 2 obj << /Name /Plant >> endobj\n"
+    calls = []
+
+    def name(value):
+        calls.append(value)
+        return LIT(value)
+
+    assert decode(ordinary[:-1], (4, 2), name, KWD, lambda value: value, PDFStream) is None
+    assert not calls
+    assert decode(ordinary, (4, 2), name, KWD, lambda value: value, PDFStream) == ({"Name": LIT("Plant")},)

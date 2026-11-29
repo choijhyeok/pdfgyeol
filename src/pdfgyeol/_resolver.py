@@ -52,7 +52,7 @@ else:
 
 _DIRECT_BYTES = 4096
 _FILE_OVERRIDES = ("read", "read1", "readall", "readinto", "readinto1", "seek", "tell")
-_PARSER_OVERRIDES = ("seek", "nexttoken", "nextobject", "do_keyword")
+_PARSER_OVERRIDES = ("seek", "nexttoken", "nextobject", "do_keyword", "nextline", "fillbuf")
 
 
 @dataclass(slots=True)
@@ -89,10 +89,10 @@ class _ResolverDocument(_ContainerDocument):
     def _read_direct_window(self, pos: int) -> bytes | None:
         pread = _pread
         parser = self._parser
-        if (
-            pread is None or type(pread) is not BuiltinFunctionType or type(parser) is not PDFParser
-            or any(name in vars(parser) for name in _PARSER_OVERRIDES)
-        ):
+        if pread is None or type(pread) is not BuiltinFunctionType or type(parser) is not PDFParser:
+            return None
+        fields = vars(parser)
+        if fields.get("fallback") is not False or any(name in fields for name in _PARSER_OVERRIDES):
             return None
         source = parser.fp
         if type(source) is not BufferedReader or any(name in vars(source) for name in _FILE_OVERRIDES):

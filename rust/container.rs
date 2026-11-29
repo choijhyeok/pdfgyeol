@@ -546,6 +546,11 @@ fn read_direct(data: &[u8], objid: u32, generation: u16) -> Option<DirectRecord<
         }
         _ => return None,
     };
+    // A bounded read may end on the keyword itself. Require its lexical
+    // boundary in the window before making any Python object.
+    if !parser.data.first().is_some_and(|byte| delimiter(*byte)) {
+        return None;
+    }
     Some(DirectRecord { value, payload })
 }
 
