@@ -59,8 +59,13 @@ fn function_code<'py>(
 }
 
 fn compatible(code: &Bound<'_, PyAny>, template: &Bound<'_, PyAny>) -> PyResult<bool> {
+    const PLAIN: i64 = 3; // CO_OPTIMIZED | CO_NEWLOCALS
+    const HAS_DOCSTRING: i64 = 0x0400_0000;
+    const FUTURE_ANNOTATIONS: i64 = 0x0100_0000;
     let integer = |name| code.getattr(name)?.extract::<i64>();
-    if integer("co_flags")? != 3
+    let flags = integer("co_flags")?;
+    let template_flags = template.getattr("co_flags")?.extract::<i64>()?;
+    if flags != template_flags & !FUTURE_ANNOTATIONS
         || integer("co_argcount")? != 1
         || integer("co_kwonlyargcount")? != 0
         || integer("co_posonlyargcount")? != 0
@@ -84,6 +89,7 @@ fn compatible(code: &Bound<'_, PyAny>, template: &Bound<'_, PyAny>) -> PyResult<
         return Ok(false);
     }
     let names = code.getattr("co_names")?.cast_into_exact::<PyTuple>()?;
+    let locals = code.getattr("co_varnames")?.cast_into_exact::<PyTuple>()?;
     let constants = code.getattr("co_consts")?.cast_into_exact::<PyTuple>()?;
     let word = |value: Bound<'_, PyAny>, expected: &str| {
         value
@@ -99,16 +105,44 @@ fn compatible(code: &Bound<'_, PyAny>, template: &Bound<'_, PyAny>) -> PyResult<
             .and_then(|value| value.extract::<i64>().ok())
             == Some(expected)
     };
-    Ok(names.len() == 3
-        && word(names.get_item(0)?, "sorted")
-        && word(names.get_item(1)?, "len")
-        && word(names.get_item(2)?, "StatisticsError")
-        // The leading constant is the unused docstring.
-        && constants.len() == 5
-        && number(constants.get_item(1)?, 0)
-        && word(constants.get_item(2)?, "no median for empty data")
-        && number(constants.get_item(3)?, 2)
-        && number(constants.get_item(4)?, 1))
+    if names.len() != 3
+        || !word(names.get_item(0)?, "sorted")
+        || !word(names.get_item(1)?, "len")
+        || !word(names.get_item(2)?, "StatisticsError")
+        || locals.len() != 3
+        || !word(locals.get_item(0)?, "data")
+        || !word(locals.get_item(1)?, "n")
+        || !word(locals.get_item(2)?, "i")
+        || constants.len()
+            != template
+                .getattr("co_consts")?
+                .cast_exact::<PyTuple>()?
+                .len()
+    {
+        return Ok(false);
+    }
+    // 3.14 encodes small integers in instructions. The compiler reference
+    // above also checks their values in that form.
+    const WITH_DOCSTRING: i64 = PLAIN | HAS_DOCSTRING;
+    let docstring = constants.get_item(0)?;
+    let is_string = docstring.cast_exact::<PyString>().is_ok();
+    Ok(match (flags, constants.len()) {
+        (PLAIN, 5) => {
+            (is_string || docstring.is_none())
+                && number(constants.get_item(1)?, 0)
+                && word(constants.get_item(2)?, "no median for empty data")
+                && number(constants.get_item(3)?, 2)
+                && number(constants.get_item(4)?, 1)
+        }
+        (WITH_DOCSTRING, 2) => {
+            is_string && word(constants.get_item(1)?, "no median for empty data")
+        }
+        // The optimized 3.14 compiler replaces the unused docstring slot.
+        (PLAIN, 2) => {
+            number(docstring, 0) && word(constants.get_item(1)?, "no median for empty data")
+        }
+        _ => false,
+    })
 }
 
 #[pyclass]

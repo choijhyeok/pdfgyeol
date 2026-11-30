@@ -39,7 +39,10 @@ _select_cells = True
 _assign_cells = True
 _use_gutter = True
 _GUTTER_BUILTINS = ("abs", "len", "list", "max", "min", "sorted", "sum", "zip")
+
+
 def _median_reference(data: Iterable[float]) -> float:
+    """Provide the compiler's code shape for the supported median body."""
     # Compile the supported stdlib body with this interpreter. The admission
     # check compares its instructions, and never calls this function.
     data = sorted(data)
@@ -76,8 +79,10 @@ def _stock_median() -> bool:
     if (gate is None or type(statistics) is not ModuleType or median is not layout._PYTHON_MEDIAN
             or type(median) is not FunctionType):
         return False
-    namespace, intrinsics = median.__globals__, getattr(median, "__builtins__", None)
-    if (namespace is not vars(statistics) or type(intrinsics) is not dict
+    namespace = median.__globals__
+    # Exact CPython functions expose this attribute on all supported versions.
+    intrinsics = median.__builtins__  # type: ignore[attr-defined, unused-ignore]
+    if (namespace is not statistics.__dict__ or type(intrinsics) is not dict
             or "sorted" in namespace or "len" in namespace
             or not _builtin(intrinsics.get("sorted"), builtins, "sorted")
             or not _builtin(intrinsics.get("len"), builtins, "len")):

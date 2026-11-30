@@ -184,3 +184,66 @@ def test_cached_median_binding_checks_current_code_before_preparing(tmp_path, mo
     with pytest.raises(RuntimeError) as caught:
         parse_pdf(path)
     assert caught.value is stop
+
+
+@pytest.mark.parametrize("lookup", ["getattr", "vars"])
+def test_median_admission_does_not_call_global_metadata_lookup(tmp_path, lookup):
+    path = tmp_path / "one-page.pdf"
+    _pdf(path, 1)
+    script = """
+import builtins
+import statistics
+import sys
+
+lookup, path = sys.argv[1:]
+median = statistics.median
+original = builtins.__dict__[lookup]
+events = []
+
+def observe(*args):
+    if ((lookup == "getattr" and len(args) > 1 and args[0] is median
+         and args[1] == "__builtins__")
+            or (lookup == "vars" and args and args[0] is statistics)):
+        events.append(lookup)
+        raise RuntimeError("extra metadata lookup")
+    if lookup == "vars" and not args:
+        return sys._getframe(1).f_locals
+    return original(*args)
+
+builtins.__dict__[lookup] = observe
+try:
+    from pdfgyeol import parse_pdf
+    result = parse_pdf(path)
+finally:
+    builtins.__dict__[lookup] = original
+assert not events
+assert result == parse_pdf(path)
+"""
+    process = run([sys.executable, "-Bs", "-c", script, lookup, str(path)],
+                  capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+
+
+@pytest.mark.parametrize("shape", ["global", "argument", "positional"])
+def test_median_with_equal_instructions_can_still_require_python(tmp_path, monkeypatch, shape):
+    path = tmp_path / "one-page.pdf"
+    _pdf(path, 1)
+    original = parse_pdf(path)
+    median = layout.median
+    code = median.__code__
+    if shape == "global":
+        monkeypatch.setitem(median.__globals__, "_test_size", len)
+        replacement = code.replace(co_names=("sorted", "_test_size", "StatisticsError"))
+    elif shape == "argument":
+        replacement = code.replace(co_varnames=("values", "n", "i"))
+    else:
+        replacement = code.replace(co_posonlyargcount=1)
+    assert replacement.co_code == code.co_code
+
+    def prepare(*args):
+        pytest.fail("declined page must not prepare native geometry")
+
+    monkeypatch.setattr(median, "__code__", replacement)
+    if _native_layout._prepare_line_page is not None:
+        monkeypatch.setattr(_native_layout, "_prepare_line_page", prepare)
+    assert parse_pdf(path) == original
