@@ -27,6 +27,7 @@ _GLYPH_FIELDS = frozenset((
     "fontname", "_text", "upright", "matrix", "size", "adv",
     "x0", "x1", "y0", "y1", "graphicstate",
 ))
+_GRAPHICS_COLOR_FIELDS = frozenset(("scolor", "ncolor"))
 
 
 def _plain_instance_fields(cls: type, fields: frozenset[str]) -> bool:
@@ -41,11 +42,17 @@ def _plain_instance_fields(cls: type, fields: frozenset[str]) -> bool:
 
 
 def _plain_glyph_production(constructors: Sequence[type]) -> bool:
-    for factory, (original, initializer) in zip(constructors, _SOURCE_GLYPH_FACTORIES):
-        if factory is not original or factory.__init__ is not initializer:
+    for factory, (original, initializer, slots) in zip(constructors, _SOURCE_GLYPH_FACTORIES):
+        if factory is not original:
             return False
+        namespace = factory.__dict__
+        if namespace.get("__init__") is not initializer or "__new__" in namespace:
+            return False
+        for name, descriptor in slots:
+            if namespace.get(name) is not descriptor:
+                return False
     return (_plain_instance_fields(LTChar, _GLYPH_FIELDS)
-            and _plain_instance_fields(PDFGraphicState, frozenset(("scolor", "ncolor"))))
+            and _plain_instance_fields(PDFGraphicState, _GRAPHICS_COLOR_FIELDS))
 
 
 class _ExtractionPage(PDFPage):
@@ -161,8 +168,7 @@ class _NativePage(_ExtractionPage):
         geometry = (*self.mediabox[:2], self.height, *origin)
         constructors = (BBox, TextStyle, TextFragment, PatternColor)
         assemble_page = None
-        if (_USE_NATIVE_PAGE_PRODUCTION and type(self) is _NativePage and _GLYPH_BATCH == 1024
-                and _plain_glyph_production(constructors)):
+        if _USE_NATIVE_PAGE_PRODUCTION and type(self) is _NativePage and _GLYPH_BATCH == 1024:
             try:
                 from ._native import _batch_glyph_assembler, assemble_page_glyphs
             except ImportError:
@@ -171,15 +177,21 @@ class _NativePage(_ExtractionPage):
                 if assemble_glyphs is _batch_glyph_assembler:
                     assemble_page = assemble_page_glyphs
 
-        if assemble_page is not None:
+        walk = _layout_leaves
+        leaves = walk(self.layout._objs)
+        # Rendering can run hooks that change the current model descriptors.
+        # Decide only after obtaining the same leaf stream as the Python loop.
+        if (assemble_page is not None and walk is _PYTHON_LAYOUT_LEAVES
+                and type(self).__dict__.get("layout") is _NATIVE_LAYOUT_PROPERTY
+                and _plain_glyph_production(constructors)):
             result = assemble_page(
-                _layout_leaves(self.layout._objs), LTChar, self, page_id, geometry, constructors,
+                leaves, LTChar, self, page_id, geometry, constructors,
             )
             if result is None:
                 return None
             fragments, remaining = result
         else:
-            result = self._source_glyph_batches(page_id, geometry, constructors, assemble_glyphs)
+            result = self._source_glyph_batches(leaves, page_id, geometry, constructors, assemble_glyphs)
             if result is None:
                 return None
             fragments, remaining = result
@@ -200,7 +212,8 @@ class _NativePage(_ExtractionPage):
         return tuple(fragments), objects, lines if lines is not None else []
 
     def _source_glyph_batches(
-        self, page_id: str, geometry: tuple[float, float, float, float, float],
+        self, leaves: Iterator[LTItem], page_id: str,
+        geometry: tuple[float, float, float, float, float],
         constructors: tuple[type[BBox], type[TextStyle], type[TextFragment], type[PatternColor]],
         assemble_glyphs: Callable[..., list[TextFragment] | None],
     ) -> tuple[list[TextFragment], list[LTItem]] | None:
@@ -221,7 +234,7 @@ class _NativePage(_ExtractionPage):
             batch.clear()
             return True
 
-        for item in _layout_leaves(self.layout._objs):
+        for item in leaves:
             if type(item) is LTChar:
                 batch.append(item)
                 if len(batch) == _GLYPH_BATCH and not flush():
@@ -253,6 +266,9 @@ class _NativePage(_ExtractionPage):
                 raise PdfminerException(error)
             self._layout: LTPage = device.get_result()
         return self._layout
+
+
+_NATIVE_LAYOUT_PROPERTY = _NativePage.layout
 
 
 def _color(value: Any) -> Color:
@@ -298,6 +314,9 @@ def _layout_leaves(items: Sequence[LTItem]) -> Iterator[LTItem]:
             yield from _layout_leaves(item._objs)
         else:
             yield item
+
+
+_PYTHON_LAYOUT_LEAVES = _layout_leaves
 
 
 def _extract_page(source: PDFPage, document_id: str) -> Page:

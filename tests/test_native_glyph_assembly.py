@@ -27,6 +27,63 @@ def _stock_json(path: Path, document_id: str) -> str:
         return dumps([asdict(extraction._extract_page(page, document_id)) for page in pdf.pages])
 
 
+def test_native_page_production_keeps_mixed_form_source_order(
+    native, native_content_pdf: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assemble = native.assemble_page_glyphs
+    calls = []
+
+    def observe(*args):
+        result = assemble(*args)
+        assert result is not None
+        calls.append((len(result[0]), [type(item).__name__ for item in result[1]]))
+        return result
+
+    monkeypatch.setattr(native, "assemble_page_glyphs", observe)
+    document = extract_pdf(native_content_pdf)
+    assert [count for count, _ in calls] == [len(page.fragments) for page in document.pages]
+    assert "LTImage" in calls[0][1] and "LTLine" in calls[1][1]
+    assert dumps([asdict(page) for page in document.pages]) == _stock_json(native_content_pdf, document.id)
+    monkeypatch.setattr(extraction, "_USE_NATIVE_PAGE_PRODUCTION", False)
+    calls.clear()
+    assert extract_pdf(native_content_pdf) == document
+    assert not calls
+
+
+@pytest.mark.parametrize("override", ["initializer", "glyph_descriptor"])
+def test_native_page_production_defers_hooks_installed_by_the_device(
+    native, native_content_pdf: Path, monkeypatch: pytest.MonkeyPatch, override: str,
+) -> None:
+    from pdfgyeol import _native_extraction
+
+    device = _native_extraction.NativePageAggregator
+    end_page = device.end_page
+    stop = ValueError("live source projection hook")
+    calls = []
+
+    def fail(*args):
+        calls.append("source")
+        raise stop
+
+    def end_and_install(self, page):
+        calls.append("end_page")
+        end_page(self, page)
+        if override == "initializer":
+            monkeypatch.setattr(extraction.TextStyle, "__init__", fail)
+        else:
+            monkeypatch.setattr(LTChar, "fontname", property(fail), raising=False)
+
+    def unexpected(*args):
+        raise AssertionError("page assembly after a live source hook")
+
+    monkeypatch.setattr(device, "end_page", end_and_install)
+    monkeypatch.setattr(native, "assemble_page_glyphs", unexpected)
+    with pytest.raises(ValueError) as caught:
+        extract_pdf(native_content_pdf)
+    assert caught.value is stop
+    assert calls == ["end_page", "source"]
+
+
 def test_batches_preserve_order_without_projected_character_dictionaries(
     native, native_content_pdf: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

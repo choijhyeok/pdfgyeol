@@ -65,9 +65,9 @@ class TextFragment:
     advance: float
 
 
-_SOURCE_GLYPH_FACTORIES = (
-    (BBox, BBox.__init__), (TextStyle, TextStyle.__init__),
-    (TextFragment, TextFragment.__init__), (PatternColor, PatternColor.__init__),
+_SOURCE_GLYPH_FACTORIES = tuple(
+    (cls, cls.__dict__["__init__"], tuple((name, cls.__dict__[name]) for name in cls.__slots__))
+    for cls in (BBox, TextStyle, TextFragment, PatternColor)
 )
 
 
