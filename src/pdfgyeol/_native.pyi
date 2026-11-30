@@ -1,7 +1,7 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from types import CodeType, FunctionType
 from typing import Any
-from pdfminer.layout import LTChar, LTLine
+from pdfminer.layout import LTChar, LTItem, LTLine
 from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
@@ -97,6 +97,17 @@ def assemble_glyphs(
     geometry: tuple[float, float, float, float, float],
     constructors: tuple[type[BBox], type[TextStyle], type[TextFragment], type[PatternColor]],
 ) -> list[TextFragment] | None: ...
+
+_batch_glyph_assembler: Callable[..., list[TextFragment] | None]
+
+def assemble_page_glyphs(
+    leaves: Iterator[LTItem],
+    glyph_type: type[LTChar],
+    page: object,
+    page_id: str,
+    geometry: tuple[float, float, float, float, float],
+    constructors: tuple[type[BBox], type[TextStyle], type[TextFragment], type[PatternColor]],
+) -> tuple[list[TextFragment], list[LTItem]] | None: ...
 
 def assemble_lines(
     lines: list[LTLine],

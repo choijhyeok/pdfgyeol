@@ -1,6 +1,7 @@
+use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyIterator, PyList, PyString, PyTuple, PyType};
 
 const MAX_BATCH: usize = 1024;
 type Constructor<'py> = Bound<'py, PyAny>;
@@ -123,15 +124,39 @@ pub fn assemble_glyphs<'py>(
     if glyphs.len() > MAX_BATCH {
         return Ok(None);
     }
+    let result = PyList::empty(py);
+    let accepted = append_glyphs(
+        py,
+        glyphs.iter(),
+        page_id,
+        number_on_document,
+        first_index,
+        geometry,
+        &constructors,
+        &result,
+    )?;
+    Ok(accepted.then_some(result))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_glyphs<'py>(
+    py: Python<'py>,
+    glyphs: impl Iterator<Item = Bound<'py, PyAny>>,
+    page_id: &Bound<'py, PyString>,
+    number_on_document: &Bound<'py, PyInt>,
+    first_index: usize,
+    geometry: PageGeometry,
+    constructors: &Constructors<'py>,
+    result: &Bound<'py, PyList>,
+) -> PyResult<bool> {
     let prefix = page_id.to_str()?;
     let (media_x, media_top, height, origin_x, origin_y) = geometry;
     let (bbox, style, fragment, pattern) = constructors;
-    let result = PyList::empty(py);
     let mut stroke_color = None;
     let mut fill_color = None;
     let mut id = format!("{prefix}:c");
     let id_prefix = id.len();
-    for (index, glyph) in (first_index..).zip(glyphs.iter()) {
+    for (index, glyph) in (first_index..).zip(glyphs) {
         let font = glyph.getattr(intern!(py, "fontname"))?;
         // For audited LTChar, get_text returns this field verbatim.
         let text = glyph.getattr(intern!(py, "_text"))?;
@@ -141,22 +166,22 @@ pub fn assemble_glyphs<'py>(
             || text.cast_exact::<PyString>().is_err()
             || upright.cast_exact::<PyBool>().is_err()
         {
-            return Ok(None);
+            return Ok(false);
         }
         let Ok(matrix) = matrix.cast_exact::<PyTuple>() else {
-            return Ok(None);
+            return Ok(false);
         };
         if matrix.len() != 6 {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(matrix) = numeric_tuple(matrix)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(size) = number(glyph.getattr(intern!(py, "size"))?)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(advance) = number(glyph.getattr(intern!(py, "adv"))?)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let x0 = glyph.getattr(intern!(py, "x0"))?;
         let x1 = glyph.getattr(intern!(py, "x1"))?;
@@ -168,7 +193,7 @@ pub fn assemble_glyphs<'py>(
             y0.cast_exact::<PyFloat>(),
             y1.cast_exact::<PyFloat>(),
         ) else {
-            return Ok(None);
+            return Ok(false);
         };
         // Match pdfplumber's projection and _bbox rebasing in that order.
         let page_x = |x| if media_x == 0.0 { x } else { x + media_x };
@@ -182,19 +207,19 @@ pub fn assemble_glyphs<'py>(
         let state = glyph.getattr(intern!(py, "graphicstate"))?;
         let Some(stroke) = project_color(
             &state.getattr(intern!(py, "scolor"))?,
-            &pattern,
+            pattern,
             Some(&mut stroke_color),
         )?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(fill) = project_color(
             &state.getattr(intern!(py, "ncolor"))?,
-            &pattern,
+            pattern,
             Some(&mut fill_color),
         )?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let style = style.call1((font, size, upright, stroke, fill))?;
         id.truncate(id_prefix);
@@ -211,6 +236,74 @@ pub fn assemble_glyphs<'py>(
             advance,
         ))?)?;
     }
-    Ok(Some(result))
+    Ok(true)
 }
 use std::fmt::Write;
+
+type PageGlyphs<'py> = Option<(Bound<'py, PyList>, Bound<'py, PyList>)>;
+
+/// Consume the existing page/Form leaf iterator at the existing batch boundaries.
+/// Non-glyph leaves keep their original order for stock projection and line assembly.
+#[pyfunction]
+pub(crate) fn assemble_page_glyphs<'py>(
+    py: Python<'py>,
+    leaves: &Bound<'py, PyIterator>,
+    glyph_type: &Bound<'py, PyType>,
+    page: &Bound<'py, PyAny>,
+    page_id: &Bound<'py, PyString>,
+    geometry: PageGeometry,
+    constructors: Constructors<'py>,
+) -> PyResult<PageGlyphs<'py>> {
+    let fragments = PyList::empty(py);
+    let remaining = PyList::empty(py);
+    let mut batch = Vec::new();
+    let flush = |batch: &[Bound<'py, PyAny>]| {
+        let result = (|| {
+            let number = page
+                .getattr(intern!(py, "page_number"))?
+                .cast_into::<PyInt>()?;
+            append_glyphs(
+                py,
+                batch.iter().cloned(),
+                page_id,
+                &number,
+                fragments.len(),
+                geometry,
+                &constructors,
+                &fragments,
+            )
+        })();
+        match result {
+            // Match the existing batch fallback. Iterator and non-glyph errors
+            // are outside this handler.
+            Err(err)
+                if err.is_instance_of::<PyAttributeError>(py)
+                    || err.is_instance_of::<PyTypeError>(py)
+                    || err.is_instance_of::<PyOverflowError>(py) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    };
+    for leaf in leaves.clone() {
+        let leaf = leaf?;
+        if leaf.get_type().is(glyph_type) {
+            batch.push(leaf);
+            if batch.len() == MAX_BATCH {
+                if !flush(&batch)? {
+                    return Ok(None);
+                }
+                batch.clear();
+            }
+        } else if leaf.is_instance(glyph_type)? {
+            return Ok(None);
+        } else {
+            remaining.append(leaf)?;
+        }
+    }
+    if !batch.is_empty() && !flush(&batch)? {
+        return Ok(None);
+    }
+    Ok(Some((fragments, remaining)))
+}

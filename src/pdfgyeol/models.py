@@ -65,6 +65,12 @@ class TextFragment:
     advance: float
 
 
+_SOURCE_GLYPH_FACTORIES = (
+    (BBox, BBox.__init__), (TextStyle, TextStyle.__init__),
+    (TextFragment, TextFragment.__init__), (PatternColor, PatternColor.__init__),
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PathSegment:
     operator: str

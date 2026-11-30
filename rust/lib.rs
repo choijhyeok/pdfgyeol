@@ -555,6 +555,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_glyphs, module)?)?;
+    module.add("_batch_glyph_assembler", module.getattr("assemble_glyphs")?)?;
+    module.add_function(wrap_pyfunction!(glyphs::assemble_page_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(lines::assemble_lines, module)?)?;
     module.add_function(wrap_pyfunction!(vector::straight_line, module)?)
 }
