@@ -53,16 +53,15 @@ def _median_reference(data: Iterable[float]) -> float:
         return (data[i - 1] + data[i]) / 2
 
 
-try:
-    from ._native import LayoutMedian
-except ImportError:
+if _prepare_line_page is None or sys.implementation.name != "cpython":
     _median_gate = None
 else:
-    _median_gate = (
-        LayoutMedian(_median_reference, FunctionType, CodeType)
-        if sys.implementation.name == "cpython"
-        else None
-    )
+    try:
+        from ._native import LayoutMedian
+    except ImportError:
+        _median_gate = None
+    else:
+        _median_gate = LayoutMedian(_median_reference, FunctionType, CodeType)
 
 
 def _builtin(function: object, module: ModuleType, name: str) -> bool:
