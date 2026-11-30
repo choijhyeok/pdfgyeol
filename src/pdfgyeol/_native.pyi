@@ -1,7 +1,27 @@
 from collections.abc import Callable
 from typing import Any
 from pdfminer.layout import LTChar, LTLine
+from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
+
+class LinePage:
+    def groups(self, subset: list[TextFragment] | tuple[TextFragment, ...]) -> list[list[int]] | None: ...
+    def label_groups(self, label: BBox, bbox_type: type[BBox]) -> list[list[int]] | None: ...
+    def neighbor_indices(self, band: list[BBox], label: BBox, bbox_type: type[BBox]) -> list[int] | None: ...
+    def owners(self, grids: list[list[BBox]], bbox_type: type[BBox]) -> tuple[list[tuple[int, int]], list[int]] | None: ...
+    def profile_owners(self, grids: list[list[BBox]], bbox_type: type[BBox],
+                       ) -> tuple[tuple[list[tuple[int, int]], list[int]], tuple[int, int, int, int]] | None: ...
+    def profile_groups(
+        self, subset: list[TextFragment] | tuple[TextFragment, ...], clock: Callable[[], int],
+    ) -> tuple[list[list[int]], int, int] | None: ...
+
+def prepare_line_page(
+    fragments: tuple[TextFragment, ...], tolerance: float,
+    types: tuple[type[TextFragment], type[BBox], type[TextStyle]],
+) -> LinePage | None: ...
+
+def gutter_cut(items: list[_Item], minimum: int, item_type: type[_Item],
+               bbox_type: type[BBox]) -> tuple[float | None] | None: ...
 
 def parse_content(
     data: bytes,

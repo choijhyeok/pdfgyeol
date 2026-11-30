@@ -1,16 +1,17 @@
 """Local geometry rules over Feature 1 evidence; no vocabulary or model calls."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
-from math import floor
-from statistics import median
-from typing import Any
+from math import floor as floor
+from statistics import median as median
+from typing import Any, Protocol
 
 from pdfplumber.table import cells_to_tables, edges_to_intersections, intersections_to_cells, merge_edges
 
 from .layout_models import (
-    LayoutConfig, PageLayout, ReadingAlternative, ReadingCandidate, Region,
+    LayoutConfig as LayoutConfig,
+    PageLayout, ReadingAlternative, ReadingCandidate, Region,
     Table, TableCell, TableRow, TextLine,
 )
 from .models import BBox, Page, TextFragment
@@ -22,8 +23,14 @@ def _union(boxes: Iterable[BBox]) -> BBox:
                 max(b.x1 for b in items), max(b.bottom for b in items))
 
 
+_PYTHON_UNION = _union
+
+
 def _area(box: BBox) -> float:
     return max(0, box.x1 - box.x0) * max(0, box.bottom - box.top)
+
+
+_PYTHON_AREA = _area
 
 
 def _contains(outer: BBox, inner: BBox, tolerance: float = 0) -> bool:
@@ -35,6 +42,9 @@ def _center_in(box: BBox, fragment: TextFragment) -> bool:
     x = (fragment.bbox.x0 + fragment.bbox.x1) / 2
     y = (fragment.bbox.top + fragment.bbox.bottom) / 2
     return box.x0 <= x <= box.x1 and box.top <= y <= box.bottom
+
+
+_PYTHON_CENTER_IN = _center_in
 
 
 def _line_groups(fragments: Iterable[TextFragment], config: LayoutConfig) -> list[list[TextFragment]]:
@@ -70,6 +80,31 @@ def _line_groups(fragments: Iterable[TextFragment], config: LayoutConfig) -> lis
     return sorted(result, key=lambda g: (min(f.bbox.top for f in g), min(f.bbox.x0 for f in g)))
 
 
+_Assigned = dict[tuple[int, int] | None, list[TextFragment]]
+_GroupLines = Callable[[Iterable[TextFragment], LayoutConfig], list[list[TextFragment]]]
+
+
+class _LineGrouper(Protocol):
+    def for_content(self, stock: _GroupLines, fragments: list[TextFragment] | tuple[TextFragment, ...],
+                    config: LayoutConfig) -> list[list[TextFragment]]: ...
+
+    def for_label(self, label: BBox, fragments: tuple[TextFragment, ...],
+                  config: LayoutConfig) -> list[list[TextFragment]]: ...
+
+    def for_neighbors(self, band: list[BBox], label: BBox, fragments: tuple[TextFragment, ...],
+                      config: LayoutConfig) -> list[TextFragment]: ...
+
+    def assign_owners(self, builder: "_Builder", page: Page, config: LayoutConfig) -> bool: ...
+
+    def gutter(self) -> "_FindGutter | None": ...
+
+
+_PrepareGroups = Callable[[Page, LayoutConfig], _LineGrouper | None]
+_PYTHON_LINE_GROUPS = _line_groups
+_PYTHON_FLOOR = floor
+_PYTHON_MEDIAN = median
+
+
 @dataclass
 class _Grid:
     id: str
@@ -78,6 +113,9 @@ class _Grid:
     inferred: set[BBox]
     vector_ids: tuple[str, ...]
     parent_cell: tuple[int, int] | None = None
+
+
+_PYTHON_GRID = _Grid
 
 
 def _edges(page: Page, tolerance: float) -> list[dict[str, Any]]:
@@ -137,7 +175,8 @@ def _edges(page: Page, tolerance: float) -> list[dict[str, Any]]:
 
 
 def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
-                       config: LayoutConfig) -> tuple[list[BBox], set[BBox]]:
+                       config: LayoutConfig, group_lines: _LineGrouper | None = None,
+                       ) -> tuple[list[BBox], set[BBox]]:
     """Refine tall side-by-side body cells from a narrow repeated label column."""
     bands: dict[tuple[float, float], list[BBox]] = defaultdict(list)
     for cell in cells:
@@ -148,7 +187,8 @@ def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
         band.sort(key=lambda b: b.x0)
         width = sum(b.x1 - b.x0 for b in band)
         label = min(band, key=lambda b: b.x1 - b.x0)
-        groups = _line_groups((f for f in fragments if _center_in(label, f)), config)
+        groups = (_line_groups((f for f in fragments if _center_in(label, f)), config)
+                  if group_lines is None else group_lines.for_label(label, fragments, config))
         # Whitespace is owned later, but blank label lines are not row starts.
         groups = [group for group in groups if any(f.text.strip() for f in group)]
         heights = [f.bbox.bottom - f.bbox.top for group in groups for f in group]
@@ -159,7 +199,8 @@ def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
             continue
         starts = [min(f.bbox.top for f in group) for group in groups]
         # Every label must have neighboring text at the same height.
-        neighbors = [f for f in fragments if any(_center_in(b, f) for b in band if b != label)]
+        neighbors = ([f for f in fragments if any(_center_in(b, f) for b in band if b != label)]
+                     if group_lines is None else group_lines.for_neighbors(band, label, fragments, config))
         if sum(any(abs(f.bbox.top - y) <= config.line_tolerance for f in neighbors) for y in starts) < len(starts) * .8:
             result.extend(band)
             continue
@@ -172,7 +213,9 @@ def _split_unruled_rows(cells: list[BBox], fragments: tuple[TextFragment, ...],
     return result, inferred
 
 
-def _grids(page: Page, config: LayoutConfig, warnings: list[str]) -> list[_Grid]:
+def _grids(
+    page: Page, config: LayoutConfig, warnings: list[str], group_lines: _LineGrouper | None = None,
+) -> list[_Grid]:
     edges = _edges(page, config.ruling_tolerance)
     if len(edges) > config.max_table_edges:
         warnings.append("table_edge_budget_exceeded")
@@ -190,7 +233,11 @@ def _grids(page: Page, config: LayoutConfig, warnings: list[str]) -> list[_Grid]
     grids: list[_Grid] = []
     for boxes in cells_to_tables(intersections_to_cells(intersections)):
         cells = [BBox(*(float(n) for n in box)) for box in boxes]
-        cells, inferred = _split_unruled_rows(cells, page.fragments, config)
+        split = _split_unruled_rows
+        if group_lines is None or split is not _PYTHON_SPLIT_ROWS:
+            cells, inferred = split(cells, page.fragments, config)
+        else:
+            cells, inferred = split(cells, page.fragments, config, group_lines)
         cells.sort(key=lambda b: (b.top, b.x0, b.bottom, b.x1))
         bbox = _union(cells)
         vector_ids = tuple(v.id for v in page.vectors if _contains(bbox, v.bbox, tolerance))
@@ -214,6 +261,11 @@ class _Item:
     column_path: tuple[int, ...] = ()
     has_text: bool = False
     fragments: tuple[TextFragment, ...] = ()
+
+
+_FindGutter = Callable[[list[_Item], LayoutConfig], float | None]
+_PYTHON_ITEM = _Item
+_ITEM_GEOMETRY_FIELDS = tuple(vars(_Item).get(name) for name in ("bbox", "size"))
 
 
 def _text_item(id: str, fragments: tuple[TextFragment, ...]) -> _Item:
@@ -308,6 +360,9 @@ def _gutter(items: list[_Item], config: LayoutConfig) -> float | None:
     return None if best is None else best_x
 
 
+_PYTHON_GUTTER = _gutter
+
+
 def _split_gutter_line(item: _Item, x: float, left: list[_Item], right: list[_Item],
                        tolerance: float) -> tuple[_Item, _Item] | None:
     """Recover two runs when a narrow gutter was missed by baseline grouping."""
@@ -338,8 +393,8 @@ def _split_gutter_line(item: _Item, x: float, left: list[_Item], right: list[_It
 
 
 def _order(items: list[_Item], config: LayoutConfig, choices: list[_Choice],
-           path: tuple[int, ...] = ()) -> list[_Item]:
-    x = _gutter(items, config)
+           path: tuple[int, ...] = (), *, find_gutter: _FindGutter | None = None) -> list[_Item]:
+    x = _gutter(items, config) if find_gutter is None else find_gutter(items, config)
     if x is None:
         return [replace(item, column_path=path) for item in sorted(items, key=lambda i: (i.bbox.top, i.bbox.x0, i.id))]
     left = [item for item in items if item.bbox.x1 <= x]
@@ -358,7 +413,16 @@ def _order(items: list[_Item], config: LayoutConfig, choices: list[_Choice],
 
     def band(a: list[_Item], b: list[_Item]) -> list[_Item]:
         child_choices = len(choices)
-        ordered = _order(a, config, choices, path + (0,)) + _order(b, config, choices, path + (1,))
+        if find_gutter is None:
+            ordered = _order(a, config, choices, path + (0,)) + _order(b, config, choices, path + (1,))
+        else:
+            def child(items: list[_Item], side: int) -> list[_Item]:
+                order = _order
+                if order is _PYTHON_ORDER:
+                    return order(items, config, choices, path + (side,), find_gutter=find_gutter)
+                return order(items, config, choices, path + (side,))
+
+            ordered = child(a, 0) + child(b, 1)
         if len(choices) != child_choices:
             return ordered  # Keep nested candidate scopes disjoint.
 
@@ -391,39 +455,59 @@ def _order(items: list[_Item], config: LayoutConfig, choices: list[_Choice],
     return result
 
 
+_PYTHON_ORDER = _order
+
+
 class _Builder:
-    def __init__(self, page: Page, config: LayoutConfig):
+    def __init__(self, page: Page, config: LayoutConfig, group_lines: _LineGrouper | None = None):
         self.page = page
         self.config = config
         self.warnings: list[str] = []
-        self.grids = _grids(page, config, self.warnings)
+        if group_lines is not None:
+            _BUILDER_NAMESPACE.__get__(self)["_prepared_groups"] = group_lines
+        grids = _grids
+        self.grids = (grids(page, config, self.warnings) if group_lines is None or grids is not _PYTHON_GRIDS
+                      else grids(page, config, self.warnings, group_lines))
         self.lines: list[TextLine] = []
         self.regions: list[Region] = []
         self.tables: list[Table] = []
         self.alternatives: list[ReadingAlternative] = []
-        self.assigned: dict[tuple[int, int] | None, list[TextFragment]] = defaultdict(list)
-        # A small vertical index bounds ownership checks to cells on that strip.
-        cell_index: dict[int, list[tuple[int, int, BBox]]] = defaultdict(list)
-        for table_index, grid in enumerate(self.grids):
-            for index, box in enumerate(grid.cells):
-                for strip in range(floor(box.top / 32), floor(box.bottom / 32) + 1):
-                    cell_index[strip].append((table_index, index, box))
-        for fragment in page.fragments:
-            strip = floor((fragment.bbox.top + fragment.bbox.bottom) / 64)
-            matches = [entry for entry in cell_index[strip] if _center_in(entry[2], fragment)]
-            owner = min(matches, key=lambda entry: (_area(entry[2]), entry[0], entry[1])) if matches else None
-            self.assigned[None if owner is None else (owner[0], owner[1])].append(fragment)
+        self.assigned: _Assigned = defaultdict(list)
+        if group_lines is None or not group_lines.assign_owners(self, page, config):
+            # A small vertical index bounds ownership checks to cells on that strip.
+            cell_index: dict[int, list[tuple[int, int, BBox]]] = defaultdict(list)
+            for table_index, grid in enumerate(self.grids):
+                for index, box in enumerate(grid.cells):
+                    for strip in range(floor(box.top / 32), floor(box.bottom / 32) + 1):
+                        cell_index[strip].append((table_index, index, box))
+            for fragment in page.fragments:
+                strip = floor((fragment.bbox.top + fragment.bbox.bottom) / 64)
+                matches = [entry for entry in cell_index[strip] if _center_in(entry[2], fragment)]
+                owner = min(matches, key=lambda entry: (_area(entry[2]), entry[0], entry[1])) if matches else None
+                self.assigned[None if owner is None else (owner[0], owner[1])].append(fragment)
         if any(not f.style.upright for f in page.fragments):
             self.warnings.append("non_upright_text_geometry_order")
 
     def content(self, owner: tuple[int, int] | None, scope_id: str) -> tuple[str, ...]:
-        groups = _line_groups(self.assigned[owner], self.config)
+        group_lines: _LineGrouper | None = (
+            _BUILDER_NAMESPACE.__get__(self).get("_prepared_groups")
+            if type(self) is _PYTHON_BUILDER else None
+        )
+        if group_lines is None or not vars(_PYTHON_BUILDER).keys().isdisjoint(
+            ("assigned", "config", "__getattribute__", "__getattr__")
+        ):
+            groups = _line_groups(self.assigned[owner], self.config)
+        else:
+            groups = group_lines.for_content(_line_groups, self.assigned[owner], self.config)
         items = [_text_item(f"{self.page.id}:l{len(self.lines) + index:06d}", tuple(group))
                  for index, group in enumerate(groups)]
         child_tables = [index for index, grid in enumerate(self.grids) if grid.parent_cell == owner]
         items.extend(_Item(f"{self.grids[index].id}:region", self.grids[index].bbox) for index in child_tables)
         choices: list[_Choice] = []
-        ordered = _order(items, self.config, choices)
+        order = _order
+        find_gutter = group_lines.gutter() if group_lines is not None and order is _PYTHON_ORDER else None
+        ordered = (order(items, self.config, choices) if find_gutter is None
+                   else order(items, self.config, choices, find_gutter=find_gutter))
 
         local_lines: dict[str, TextLine] = {}
         for item in sorted((item for item in ordered if item.fragments),
@@ -501,10 +585,33 @@ class _Builder:
 
 def infer_page(page: Page, config: LayoutConfig | None = None) -> PageLayout:
     """Infer a single page; every source fragment has one canonical owner."""
+    from ._native_layout import _native_groups, _prepare_line_page
+
+    return _infer_page(page, config, _native_groups if _prepare_line_page is not None else None)
+
+
+_PYTHON_GRIDS = _grids
+_PYTHON_SPLIT_ROWS = _split_unruled_rows
+_PYTHON_BUILDER = _Builder
+_PYTHON_BUILDER_INIT = _Builder.__init__
+_BUILDER_NAMESPACE = vars(_Builder)["__dict__"]
+
+
+def _stock_builder(factory: type[_Builder]) -> bool:
+    return (factory is _PYTHON_BUILDER and vars(factory).get("__init__") is _PYTHON_BUILDER_INIT
+            and "__new__" not in vars(factory))
+
+
+def _infer_page(
+    page: Page, config: LayoutConfig | None, prepare_groups: _PrepareGroups | None = None,
+) -> PageLayout:
     config = config or LayoutConfig()
     if config.line_tolerance <= 0 or config.ruling_tolerance <= 0 or config.minimum_column_lines < 1:
         raise ValueError("Layout tolerances and minimum column support must be positive")
-    builder = _Builder(page, config)
+    group_lines = prepare_groups(page, config) if prepare_groups is not None and _stock_builder(_Builder) else None
+    factory = _Builder
+    builder = (factory(page, config) if group_lines is None or not _stock_builder(factory)
+               else factory(page, config, group_lines))
     reading_order = builder.content(None, page.id)
     result = PageLayout(page.id, tuple(builder.lines), tuple(builder.regions), tuple(builder.tables),
                         reading_order, tuple(builder.alternatives), tuple(builder.warnings))
