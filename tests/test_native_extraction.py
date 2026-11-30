@@ -416,6 +416,89 @@ def test_native_horizontal_geometry_rejects_entire_out_of_range_run() -> None:
     assert native.horizontal_glyphs([glyph] * 4097, *params) is None
 
 
+def test_compact_horizontal_and_identity_geometry_match_row_plans() -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+    glyph = (0.25, "fi", True)
+    matrix = (1, -0.0, 0.0, -1, -0.0, 12)
+    args = (matrix, (0, -0.0), 10, 0.5, -0.0, 5, 0, 0.01, -0.25)
+    items = [glyph, 20, *([glyph] * 8), -0.0]
+    seq = [b"\x00\x20", 20, *([b"\x00\x20"] * 8), -0.0]
+    cache = {32: glyph}
+    original = native.horizontal_glyphs(items, *args)
+    assert original is not None
+    for compact in (native.horizontal_glyphs(items, *args, compact=True),
+                    native.identity_cached_glyphs(seq, cache, *args, compact=True)):
+        assert compact is not None
+        x, upright, rows = compact
+        assert type(rows) is zip
+        assert _typed((x, upright, list(rows))) == _typed(original)
+        assert list(rows) == []
+    short = native.horizontal_glyphs([glyph], *args, compact=True)
+    assert short is not None and type(short[2]) is list
+    assert native.horizontal_glyphs([*items, 1 << 60], *args, compact=True) is None
+    assert native.identity_cached_glyphs([*seq, b"\x00\x21"], cache, *args, compact=True) is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_compact_show_keeps_live_constructor_descriptor_and_extend(monkeypatch, fail) -> None:
+    pytest.importorskip("pdfgyeol._native")
+    from pdfminer.pdfcolor import PREDEFINED_COLORSPACE
+    from pdfminer.pdffont import PDFType1Font
+    from pdfminer.pdfinterp import PDFGraphicState
+
+    from pdfgyeol import _native_extraction as ne
+
+    manager = PDFResourceManager()
+    font = PDFType1Font(manager, {"BaseFont": LIT("Helvetica")})
+    graphics = PDFGraphicState()
+    colorspace = PREDEFINED_COLORSPACE["DeviceGray"]
+    stop = TypeError("live glyph setter")
+    observations = []
+    for compact in (False, True):
+        events = []
+        device = ne.NativePageAggregator(manager)
+        device._font_glyphs = {}
+        device._cached_glyph_count = 0
+        device.cur_mcid, device.cur_tag = 5, "Span"
+
+        class Sink:
+            def extend(self, chars):
+                events.append(("extend", tuple(_typed(char.__dict__) for char in chars)))
+                assert all(type(char) is LTChar and char.graphicstate is graphics
+                           and char.ncs is colorspace and char.height is char.size for char in chars)
+
+        class LiveAllocator:
+            def __new__(cls):
+                events.append(("new", cls.__name__))
+                device.cur_item = Sink()
+                return object.__new__(LTChar)
+
+        def advance(obj, value):
+            events.append(("advance", obj._text, obj.fontname, value.hex()))
+            if fail and obj._text == "C":
+                raise stop
+            obj.__dict__["adv"] = value
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ne, "_USE_COMPACT_HORIZONTAL_PLAN", compact)
+            patch.setattr(ne, "LTChar", LiveAllocator)
+            patch.setattr(LTChar, "adv", property(fset=advance), raising=False)
+            args = ([b"ABCD EFGH"], (1, -0.0, 0, 1, -0.0, 15), (0, -0.0),
+                    font, 10, 0.75, -0.0, 2, 0, 0.01, colorspace, graphics)
+            if fail:
+                with pytest.raises(TypeError) as caught:
+                    device.render_string_horizontal(*args)
+                assert caught.value is stop
+            else:
+                pen = device.render_string_horizontal(*args)
+                events.append(("pen", _typed(pen)))
+        observations.append(events)
+
+    assert observations[0] == observations[1]
+    names = [event[0] for event in observations[1]]
+    assert names == ["new", "advance"] * (3 if fail else 9) + ([] if fail else ["extend", "pen"])
+
+
 @pytest.mark.parametrize("seq", [
     [b"\x00\x20", b"\x00\x21"],
     [b"\x00\x20", b"\x00"],

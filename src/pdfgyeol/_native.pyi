@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from types import CodeType, FunctionType
 from typing import Any
 from pdfminer.layout import LTChar, LTLine
@@ -58,9 +58,11 @@ def horizontal_glyphs(
     rise: float,
     dxscale: float,
     descent: float,
+    *,
+    compact: bool = False,
 ) -> tuple[
     float, bool,
-    list[tuple[str, float, float, float, tuple[float, float, float, float], float, float]],
+    Iterable[tuple[str, float, float, float, tuple[float, float, float, float], float, float]],
 ] | None: ...
 
 def identity_cached_glyphs(
@@ -75,9 +77,11 @@ def identity_cached_glyphs(
     rise: float,
     dxscale: float,
     descent: float,
+    *,
+    compact: bool = False,
 ) -> tuple[
     float, bool,
-    list[tuple[str, float, float, float, tuple[float, float, float, float], float, float]],
+    Iterable[tuple[str, float, float, float, tuple[float, float, float, float], float, float]],
 ] | None: ...
 
 def straight_line(

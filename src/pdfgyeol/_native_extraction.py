@@ -1,7 +1,8 @@
 """Optional Rust extraction for the audited pdfminer interpreter."""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from sys import implementation
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from pdfminer import settings
@@ -46,7 +47,8 @@ else:
 
 _Glyph = tuple[float, str, bool]
 _PositionedGlyph = tuple[str, float, float, float, Rect, float, float]
-_TextPlan = tuple[float, bool, list[_PositionedGlyph]]
+_TextPlan = tuple[float, bool, Iterable[_PositionedGlyph]]
+_USE_COMPACT_HORIZONTAL_PLAN = implementation.name == "cpython"
 _horizontal_glyphs: Callable[
     [list[_Glyph | int | float], Matrix, Point, float, float, float, float, float, float, float],
     _TextPlan | None,
@@ -261,25 +263,40 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                 and type(font.fontname) is str
                 and not settings.STRICT
                 and not any(logger.isEnabledFor(logging.DEBUG) for logger in _TEXT_LOGGERS)):
+            compact = _USE_COMPACT_HORIZONTAL_PLAN and type(self) is NativePageAggregator
             if (_identity_cached_glyphs is not None and type(font) is PDFCIDFont
                     and type(font.cmap) is IdentityCMap):
                 cached_glyphs = self._font_glyphs.get(font)
                 if cached_glyphs:
                     try:
-                        plan = _identity_cached_glyphs(
-                            seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace, wordspace,
-                            rise, dxscale, font.get_descent(),
-                        )
+                        identity = _identity_cached_glyphs
+                        if compact and identity is identity_cached_glyphs:
+                            plan = identity_cached_glyphs(
+                                seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace,
+                                wordspace, rise, dxscale, font.get_descent(), compact=True,
+                            )
+                        else:
+                            plan = identity(
+                                seq, cached_glyphs, matrix, pos, fontsize, scaling, charspace,
+                                wordspace, rise, dxscale, font.get_descent(),
+                            )
                     except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
                         pass
             if plan is None:
                 try:
                     items = self._prepare_text(seq, font)
                     if items:
-                        plan = _horizontal_glyphs(
-                            items, matrix, pos, fontsize, scaling, charspace, wordspace,
-                            rise, dxscale, font.get_descent(),
-                        )
+                        horizontal = _horizontal_glyphs
+                        if compact and horizontal is horizontal_glyphs:
+                            plan = horizontal_glyphs(
+                                items, matrix, pos, fontsize, scaling, charspace, wordspace,
+                                rise, dxscale, font.get_descent(), compact=True,
+                            )
+                        else:
+                            plan = horizontal(
+                                items, matrix, pos, fontsize, scaling, charspace, wordspace,
+                                rise, dxscale, font.get_descent(),
+                            )
                 except (PDFException, ArithmeticError, LookupError, TypeError, ValueError):
                     # Preserve malformed-font errors and their order in stock rendering.
                     pass

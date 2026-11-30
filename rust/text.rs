@@ -1,7 +1,9 @@
-use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::{ffi, prelude::*, Borrowed};
 
 const MAX_RUN_ITEMS: usize = 4096;
+const COMPACT_MIN_ITEMS: usize = 8;
+const GLYPH_FIELDS: usize = 7;
 
 #[derive(Clone, Copy)]
 struct Number {
@@ -81,11 +83,45 @@ impl<'py> Item<'py> {
     }
 }
 
-type TextPlan<'py> = Option<(f64, bool, Bound<'py, PyList>)>;
+type TextPlan<'py> = Option<(f64, bool, Bound<'py, PyAny>)>;
+
+enum Glyphs<'py> {
+    Rows(Bound<'py, PyList>),
+    Fields(Vec<Bound<'py, PyAny>>),
+}
+
+impl<'py> Glyphs<'py> {
+    fn new(py: Python<'py>, compact: bool, upper: Option<usize>) -> Self {
+        // The flat list and its iterator have a fixed setup cost per show.
+        if let Some(size) = upper.filter(|size| compact && *size >= COMPACT_MIN_ITEMS) {
+            Self::Fields(Vec::with_capacity(size * GLYPH_FIELDS))
+        } else {
+            Self::Rows(PyList::empty(py))
+        }
+    }
+
+    fn finish(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Rows(rows) => Ok(rows.into_any()),
+            Self::Fields(fields) => {
+                let iter = PyList::new(py, fields)?.try_iter()?;
+                // Use the CPython built-in type directly. The list iterator
+                // yields consecutive groups of seven, and zip can reuse its
+                // result tuple when the consumer immediately unpacks it.
+                // SAFETY: PyZip_Type is an interpreter-owned static type.
+                let zip = unsafe {
+                    Borrowed::from_ptr(py, std::ptr::addr_of_mut!(ffi::PyZip_Type).cast())
+                };
+                zip.call1((&iter, &iter, &iter, &iter, &iter, &iter, &iter))
+            }
+        }
+    }
+}
 
 /// Lay out one horizontal text-show operation without mutating its device.
 /// Items are either (glyph width, Unicode text, word-space flag) or TJ offsets.
 #[pyfunction]
+#[pyo3(signature = (items, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent, *, compact = false))]
 #[allow(clippy::too_many_arguments)]
 pub fn horizontal_glyphs<'py>(
     py: Python<'py>,
@@ -99,6 +135,7 @@ pub fn horizontal_glyphs<'py>(
     rise: f64,
     dxscale: f64,
     descent: f64,
+    compact: bool,
 ) -> PyResult<TextPlan<'py>> {
     if items.is_empty() || items.len() > MAX_RUN_ITEMS {
         return Ok(None);
@@ -109,12 +146,14 @@ pub fn horizontal_glyphs<'py>(
     });
     layout(
         py, items, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
+        compact,
     )
 }
 
 /// Decode exact two-byte IdentityCMap tokens with existing page-local metrics.
 /// A miss or unsupported item declines the whole show without updating the cache.
 #[pyfunction]
+#[pyo3(signature = (seq, cache, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent, *, compact = false))]
 #[allow(clippy::too_many_arguments)]
 pub fn identity_cached_glyphs<'py>(
     py: Python<'py>,
@@ -129,6 +168,7 @@ pub fn identity_cached_glyphs<'py>(
     rise: f64,
     dxscale: f64,
     descent: f64,
+    compact: bool,
 ) -> PyResult<TextPlan<'py>> {
     let Ok(seq) = seq.cast_exact::<PyList>() else {
         return Ok(None);
@@ -169,6 +209,7 @@ pub fn identity_cached_glyphs<'py>(
     let items = std::iter::once(Ok(Some(first))).chain(items);
     layout(
         py, items, matrix, pos, fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
+        compact,
     )
 }
 
@@ -185,6 +226,7 @@ fn layout<'py>(
     rise: f64,
     dxscale: f64,
     descent: f64,
+    compact: bool,
 ) -> PyResult<TextPlan<'py>> {
     if ![
         fontsize, scaling, charspace, wordspace, rise, dxscale, descent,
@@ -219,7 +261,7 @@ fn layout<'py>(
     let mut x = start_x.value;
     let mut integer_x = start_x.integer;
     let mut needs_spacing = false;
-    let glyphs = PyList::empty(py);
+    let mut glyphs = Glyphs::new(py, compact, items.size_hint().1);
     for item in items {
         let Some(item) = item? else {
             return Ok(None);
@@ -270,7 +312,22 @@ fn layout<'py>(
             if !width.is_finite() || !height.is_finite() {
                 return Ok(None);
             }
-            glyphs.append((text, tx, ty, advance, (x0, y0, x1, y1), width, height))?;
+            match &mut glyphs {
+                Glyphs::Rows(rows) => {
+                    rows.append((text, tx, ty, advance, (x0, y0, x1, y1), width, height))?;
+                }
+                Glyphs::Fields(fields) => {
+                    fields.extend([
+                        text.into_any(),
+                        PyFloat::new(py, tx).into_any(),
+                        PyFloat::new(py, ty).into_any(),
+                        PyFloat::new(py, advance).into_any(),
+                        PyTuple::new(py, [x0, y0, x1, y1])?.into_any(),
+                        PyFloat::new(py, width).into_any(),
+                        PyFloat::new(py, height).into_any(),
+                    ]);
+                }
+            }
             x += advance;
             if space && wordspace != 0.0 {
                 x += wordspace;
@@ -284,5 +341,5 @@ fn layout<'py>(
             return Ok(None);
         }
     }
-    Ok(Some((x, upright, glyphs)))
+    Ok(Some((x, upright, glyphs.finish(py)?)))
 }
