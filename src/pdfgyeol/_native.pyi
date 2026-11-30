@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from types import CodeType, FunctionType
 from typing import Any
 from pdfminer.layout import LTChar, LTLine
 from .layout import _Item
@@ -14,6 +15,10 @@ class LinePage:
     def profile_groups(
         self, subset: list[TextFragment] | tuple[TextFragment, ...], clock: Callable[[], int],
     ) -> tuple[list[list[int]], int, int] | None: ...
+
+def layout_function_code(
+    function: object, function_type: type[FunctionType], code_type: type[CodeType],
+) -> CodeType | None: ...
 
 def prepare_line_page(
     fragments: tuple[TextFragment, ...], tolerance: float,

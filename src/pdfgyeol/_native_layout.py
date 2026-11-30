@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
+import math
+import statistics
+import sys
 from collections import defaultdict
 from collections.abc import Iterable
 from math import isfinite
-from types import MemberDescriptorType
+from types import BuiltinFunctionType, CodeType, FunctionType, MemberDescriptorType, ModuleType
 from typing import TYPE_CHECKING
 
 from . import layout
@@ -13,6 +17,8 @@ from .layout_models import LayoutConfig
 from .models import BBox, Page, TextFragment, TextStyle, _BBOX_INIT, _BBOX_VALUE_EQUAL
 
 if TYPE_CHECKING:
+    from statistics import StatisticsError
+
     from ._native import LinePage
 
 try:
@@ -29,10 +35,85 @@ except ImportError:
 else:
     _gutter_cut = gutter_cut
 
+try:
+    from ._native import layout_function_code
+except ImportError:
+    _function_code = None
+else:
+    _function_code = (
+        layout_function_code
+        if sys.implementation.name == "cpython"
+        else None
+    )
+
 _select_cells = True
 _assign_cells = True
 _use_gutter = True
 _GUTTER_BUILTINS = ("abs", "len", "list", "max", "min", "sorted", "sum", "zip")
+_checked_median: CodeType | None = None
+
+
+def _median_reference(data: Iterable[float]) -> float:
+    # Compile the supported stdlib body with this interpreter. The admission
+    # check compares its instructions, and never calls this function.
+    data = sorted(data)
+    n = len(data)
+    if n == 0:
+        raise StatisticsError("no median for empty data")
+    if n % 2 == 1:
+        return data[n // 2]
+    else:
+        i = n // 2
+        return (data[i - 1] + data[i]) / 2
+
+
+def _builtin(function: object, module: ModuleType, name: str) -> bool:
+    # These fields on an exact built-in function cannot be reassigned or
+    # copied onto an ordinary Python wrapper.
+    return (type(function) is BuiltinFunctionType
+            and function.__self__ is module and function.__name__ == name)
+
+
+def _stock_median() -> bool:
+    global _checked_median
+    median, function_code = layout.median, _function_code
+    if (function_code is None or type(statistics) is not ModuleType or median is not layout._PYTHON_MEDIAN
+            or type(median) is not FunctionType):
+        return False
+    namespace, intrinsics = median.__globals__, getattr(median, "__builtins__", None)
+    if (namespace is not vars(statistics) or type(intrinsics) is not dict
+            or "sorted" in namespace or "len" in namespace
+            or not _builtin(intrinsics.get("sorted"), builtins, "sorted")
+            or not _builtin(intrinsics.get("len"), builtins, "len")):
+        return False
+    code = function_code(median, FunctionType, CodeType)
+    if code is None:
+        return False
+    if code is _checked_median:
+        return True
+    reference = function_code(_median_reference, FunctionType, CodeType)
+    if reference is None:
+        return False
+    # The leading constant is the unused docstring. Match the actually
+    # referenced constants, globals, calling convention and exception table.
+    constants = code.co_consts[1:]
+    names = code.co_names
+    if (code.co_code != reference.co_code or code.co_flags != 3
+            or code.co_argcount != 1 or code.co_kwonlyargcount or code.co_posonlyargcount
+            or code.co_stacksize != reference.co_stacksize or code.co_nlocals != 3
+            or code.co_freevars or code.co_cellvars or code.co_exceptiontable
+            or tuple(map(type, names)) != (str, str, str)
+            or names != ("sorted", "len", "StatisticsError")
+            or tuple(map(type, constants)) != (int, str, int, int)
+            or constants != (0, "no median for empty data", 2, 1)):
+        return False
+    _checked_median = code
+    return True
+
+
+def _stock_dependencies() -> bool:
+    floor = layout.floor
+    return floor is layout._PYTHON_FLOOR and _builtin(floor, math, "floor") and _stock_median()
 
 
 def _plain_slots(cls: type, *fields: str) -> bool:
@@ -69,6 +150,7 @@ def _eligible(page: Page, config: LayoutConfig) -> bool:
         and layout._line_groups is layout._PYTHON_LINE_GROUPS
         and layout._grids is layout._PYTHON_GRIDS
         and layout._split_unruled_rows is layout._PYTHON_SPLIT_ROWS
+        and _stock_dependencies()
     )
 
 
@@ -84,7 +166,7 @@ def _native_gutter(items: list[layout._Item], config: LayoutConfig) -> float | N
             or item_fields.get("size") is not layout._ITEM_GEOMETRY_FIELDS[1]
             or scope.get("BBox") is not BBox or box_fields.get("__init__") is not _BBOX_INIT
             or "__new__" in box_fields or layout._union is not layout._PYTHON_UNION
-            or layout.median is not layout._PYTHON_MEDIAN or not scope.keys().isdisjoint(_GUTTER_BUILTINS)
+            or not _stock_median() or not scope.keys().isdisjoint(_GUTTER_BUILTINS)
             or not _plain_slots(BBox, "x0", "top", "x1", "bottom")
             or not _plain_slots(LayoutConfig, "minimum_column_lines")):
         return stock(items, config)
@@ -104,7 +186,7 @@ class _Groups:
 
     def _current(self, config: LayoutConfig) -> bool:
         if (layout._line_groups is not layout._PYTHON_LINE_GROUPS or type(config) is not LayoutConfig
-                or layout.floor is not layout._PYTHON_FLOOR or layout.median is not layout._PYTHON_MEDIAN
+                or not _stock_dependencies()
                 or vars(layout).get("defaultdict") is not defaultdict
                 or not _group_slots()):
             return False

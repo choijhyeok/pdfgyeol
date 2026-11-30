@@ -1,5 +1,8 @@
 """Observe the public layout boundary through ordinary PDFs."""
 
+from subprocess import run
+import sys
+
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
@@ -95,3 +98,89 @@ def test_bbox_change_after_layout_starts_uses_live_geometry(tmp_path, monkeypatc
             return result.to_json(indent=None), observations
 
     assert run(False) == run(True)
+
+
+@pytest.mark.parametrize("dependency", ["floor", "median", "both", "same-median-object"])
+def test_dependencies_replaced_before_import_skip_native_page(tmp_path, dependency):
+    path = tmp_path / "columns.pdf"
+    canvas = Canvas(str(path), pagesize=(180, 180), invariant=1)
+    canvas.drawString(22, 130, "Left")
+    canvas.drawString(104, 130, "Right")
+    canvas.save()
+    script = """
+import math
+import statistics
+import sys
+from functools import wraps
+
+which, path = sys.argv[1:]
+seen = []
+stop = RuntimeError("layout dependency")
+floor = math.floor
+median = statistics.median
+
+@wraps(floor)
+def outside_floor(value):
+    if sys._getframe(1).f_globals.get("__name__") == "pdfgyeol.layout":
+        seen.append("floor")
+        raise stop
+    return floor(value)
+
+@wraps(median)
+def outside_median(values):
+    if sys._getframe(1).f_code.co_name == "_line_groups":
+        seen.append("median")
+        raise stop
+    return median(values)
+
+if which in ("floor", "both"):
+    math.floor = outside_floor
+if which in ("median", "both"):
+    statistics.median = outside_median
+if which == "same-median-object":
+    def stop_median(data):
+        raise _pdfgyeol_test_stop
+    statistics._pdfgyeol_test_stop = stop
+    statistics.median.__code__ = stop_median.__code__
+
+from pdfgyeol import _native_layout, parse_pdf
+
+def prepare(*args):
+    raise AssertionError("declined page must not prepare native geometry")
+
+if _native_layout._prepare_line_page is not None:
+    _native_layout._prepare_line_page = prepare
+try:
+    parse_pdf(path)
+except RuntimeError as error:
+    assert error is stop
+else:
+    raise AssertionError("the original exception was skipped")
+assert seen == ([] if which == "same-median-object" else
+                ["median" if which == "median" else "floor"])
+"""
+    run_process = run([sys.executable, "-Bs", "-c", script, dependency, str(path)],
+                      capture_output=True, text=True)
+    assert run_process.returncode == 0, run_process.stderr
+
+
+def test_cached_median_binding_checks_current_code_before_preparing(tmp_path, monkeypatch):
+    path = tmp_path / "one-page.pdf"
+    _pdf(path, 1)
+    parse_pdf(path)
+    median = layout.median
+    stop = RuntimeError("median body replaced")
+
+    def replacement(data):
+        raise _pdfgyeol_test_stop
+
+    def prepare(*args):
+        pytest.fail("declined page must not prepare native geometry")
+
+    monkeypatch.setitem(median.__globals__, "_pdfgyeol_test_stop", stop)
+    monkeypatch.setattr(median, "__code__", replacement.__code__)
+    if _native_layout._prepare_line_page is not None:
+        monkeypatch.setattr(_native_layout, "_prepare_line_page", prepare)
+    with pytest.raises(RuntimeError) as caught:
+        parse_pdf(path)
+    assert caught.value is stop
