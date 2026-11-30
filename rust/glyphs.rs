@@ -251,9 +251,10 @@ fn page_leaves<'py>(
     let mut roots = roots.try_iter()?;
     let (glyph, container) = types.clone();
     let walk = walk.clone();
-    let mut branch: Option<Bound<'py, PyIterator>> = None;
+    // The Python walker retains the parent container while yielding its leaves.
+    let mut branch: Option<(Bound<'py, PyAny>, Bound<'py, PyIterator>)> = None;
     Ok(std::iter::from_fn(move || loop {
-        if let Some(iter) = branch.as_mut() {
+        if let Some((_, iter)) = branch.as_mut() {
             if let Some(leaf) = iter.next() {
                 return Some(leaf);
             }
@@ -275,7 +276,7 @@ fn page_leaves<'py>(
                     .and_then(|children| walk.call1((children,)))
                     .and_then(|leaves| leaves.try_iter());
                 match children {
-                    Ok(leaves) => branch = Some(leaves),
+                    Ok(leaves) => branch = Some((item, leaves)),
                     Err(err) => return Some(Err(err)),
                 }
             }
