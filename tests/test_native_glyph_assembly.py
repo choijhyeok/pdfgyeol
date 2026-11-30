@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pdfplumber
 import pytest
-from pdfminer.layout import LTChar
+from pdfminer.layout import LTChar, LTFigure
+from reportlab.pdfgen.canvas import Canvas
 
-from pdfgyeol import extract_pdf
+from pdfgyeol import DecisionConfig, extract_pdf, parse_pdf
 from pdfgyeol import extraction
 from test_extraction_perf import projection_pdf
 from test_native_extraction import native_content_pdf
@@ -48,6 +49,100 @@ def test_native_page_production_keeps_mixed_form_source_order(
     calls.clear()
     assert extract_pdf(native_content_pdf) == document
     assert not calls
+
+
+@pytest.fixture
+def two_forms_pdf(tmp_path: Path) -> Path:
+    path = tmp_path / "forms.pdf"
+    canvas = Canvas(str(path), invariant=1)
+    canvas.beginForm("nested")
+    canvas.drawString(1, 30, "AB")
+    canvas.endForm()
+    canvas.beginForm("first")
+    canvas.doForm("nested")
+    canvas.drawString(5, 40, "XY")
+    canvas.endForm()
+    canvas.beginForm("second")
+    canvas.drawString(10, 50, "CD")
+    canvas.endForm()
+    canvas.doForm("first")
+    canvas.doForm("second")
+    canvas.showPage()
+    canvas.save()
+    return path
+
+
+@pytest.mark.parametrize(("change", "expected", "events"), [
+    ("render", "YXABDC", ["replacement"] * 3),
+    ("child", "BAXYDC", ["children", "replacement", "replacement"]),
+])
+def test_native_page_production_uses_live_form_walker(
+    native, two_forms_pdf: Path, monkeypatch: pytest.MonkeyPatch, change, expected, events,
+) -> None:
+    from pdfgyeol import _native_extraction
+
+    device = _native_extraction.NativePageAggregator
+    end_page, walk = device.end_page, extraction._layout_leaves
+    observed = []
+
+    def replacement(items):
+        observed.append("replacement")
+        yield from reversed(list(walk(items)))
+
+    class Children(list):
+        def __iter__(self):
+            observed.append("children")
+            monkeypatch.setattr(extraction, "_layout_leaves", replacement)
+            return super().__iter__()
+
+    def end_and_replace(self, page):
+        observed.append("end_page")
+        end_page(self, page)
+        if change == "render":
+            monkeypatch.setattr(extraction, "_layout_leaves", replacement)
+        else:
+            figure = next(item for item in self.get_result() if isinstance(item, LTFigure))
+            figure._objs = Children(figure._objs)
+
+    monkeypatch.setattr(device, "end_page", end_and_replace)
+    document = parse_pdf(two_forms_pdf, decision_config=DecisionConfig(enabled=False))
+    fragments = document.pages[0].source.fragments
+    assert "".join(fragment.text for fragment in fragments) == expected
+    assert [fragment.source_index for fragment in fragments] == list(range(len(expected)))
+    assert observed == ["end_page", *events]
+
+
+@pytest.mark.parametrize("error_type", [StopIteration, ValueError])
+def test_native_page_production_preserves_generator_errors(
+    native, two_forms_pdf: Path, monkeypatch: pytest.MonkeyPatch, error_type,
+) -> None:
+    from pdfgyeol import _native_extraction
+
+    device = _native_extraction.NativePageAggregator
+    end_page = device.end_page
+    error = error_type("Form children")
+    events = []
+
+    class ObservedFigure(LTFigure):
+        def __getattribute__(self, name):
+            if name == "_objs":
+                events.append("children")
+                raise error
+            return super().__getattribute__(name)
+
+    def end_and_replace(self, page):
+        events.append("end_page")
+        end_page(self, page)
+        figure = next(item for item in self.get_result() if isinstance(item, LTFigure))
+        figure.__class__ = ObservedFigure
+
+    monkeypatch.setattr(device, "end_page", end_and_replace)
+    expected = RuntimeError if error_type is StopIteration else error_type
+    with pytest.raises(expected) as caught:
+        parse_pdf(two_forms_pdf, decision_config=DecisionConfig(enabled=False))
+    original = caught.value.__cause__ if error_type is StopIteration else caught.value
+    assert original is error
+    assert events == ["end_page", "children"]
 
 
 @pytest.mark.parametrize("override", ["initializer", "glyph_descriptor"])

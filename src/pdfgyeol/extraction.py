@@ -51,8 +51,7 @@ def _plain_glyph_production(constructors: Sequence[type]) -> bool:
         for name, descriptor in slots:
             if namespace.get(name) is not descriptor:
                 return False
-    return (type(LTContainer) is type
-            and _plain_instance_fields(LTChar, _GLYPH_FIELDS)
+    return (_plain_instance_fields(LTChar, _GLYPH_FIELDS)
             and _plain_instance_fields(PDFGraphicState, _GRAPHICS_COLOR_FIELDS))
 
 
@@ -179,20 +178,20 @@ class _NativePage(_ExtractionPage):
                     assemble_page = assemble_page_glyphs
 
         walk = _layout_leaves
-        roots = self.layout._objs
+        leaves = walk(self.layout._objs)
         # Rendering can run hooks that change the current model descriptors.
         # Decide only after obtaining the same leaf stream as the Python loop.
         if (assemble_page is not None and walk is _PYTHON_LAYOUT_LEAVES
                 and type(self).__dict__.get("layout") is _NATIVE_LAYOUT_PROPERTY
                 and _plain_glyph_production(constructors)):
             result = assemble_page(
-                roots, (LTChar, LTContainer), walk, self, page_id, geometry, constructors,
+                leaves, LTChar, self, page_id, geometry, constructors,
             )
             if result is None:
                 return None
             fragments, remaining = result
         else:
-            result = self._source_glyph_batches(walk(roots), page_id, geometry, constructors, assemble_glyphs)
+            result = self._source_glyph_batches(leaves, page_id, geometry, constructors, assemble_glyphs)
             if result is None:
                 return None
             fragments, remaining = result

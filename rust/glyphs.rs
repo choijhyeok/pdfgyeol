@@ -241,59 +241,14 @@ fn append_glyphs<'py>(
 use std::fmt::Write;
 
 type PageGlyphs<'py> = Option<(Bound<'py, PyList>, Bound<'py, PyList>)>;
-type LayoutTypes<'py> = (Bound<'py, PyType>, Bound<'py, PyType>);
 
-fn page_leaves<'py>(
-    roots: &Bound<'py, PyAny>,
-    types: &LayoutTypes<'py>,
-    walk: &Bound<'py, PyAny>,
-) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py> {
-    let mut roots = roots.try_iter()?;
-    let (glyph, container) = types.clone();
-    let walk = walk.clone();
-    // The Python walker retains the parent container while yielding its leaves.
-    let mut branch: Option<(Bound<'py, PyAny>, Bound<'py, PyIterator>)> = None;
-    Ok(std::iter::from_fn(move || loop {
-        if let Some((_, iter)) = branch.as_mut() {
-            if let Some(leaf) = iter.next() {
-                return Some(leaf);
-            }
-            branch = None;
-        }
-        let root = roots.next()?;
-        let item = match root {
-            Ok(item) => item,
-            Err(err) => return Some(Err(err)),
-        };
-        if item.get_type_ptr() == glyph.as_ptr().cast() {
-            return Some(Ok(item));
-        }
-        match item.is_instance(&container) {
-            Ok(false) => return Some(Ok(item)),
-            Ok(true) => {
-                let children = item
-                    .getattr(intern!(item.py(), "_objs"))
-                    .and_then(|children| walk.call1((children,)))
-                    .and_then(|leaves| leaves.try_iter());
-                match children {
-                    Ok(leaves) => branch = Some((item, leaves)),
-                    Err(err) => return Some(Err(err)),
-                }
-            }
-            Err(err) => return Some(Err(err)),
-        }
-    }))
-}
-
-/// Fold the page root, delegating each nested branch to the existing leaf walker.
+/// Consume the original Python leaf iterator at the existing batch boundaries.
 /// Non-glyph leaves keep their original order for stock projection and line assembly.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_page_glyphs<'py>(
     py: Python<'py>,
-    roots: &Bound<'py, PyAny>,
-    types: LayoutTypes<'py>,
-    walk: &Bound<'py, PyAny>,
+    leaves: &Bound<'py, PyIterator>,
+    glyph_type: &Bound<'py, PyType>,
     page: &Bound<'py, PyAny>,
     page_id: &Bound<'py, PyString>,
     geometry: PageGeometry,
@@ -302,7 +257,6 @@ pub(crate) fn assemble_page_glyphs<'py>(
     let fragments = PyList::empty(py);
     let remaining = PyList::empty(py);
     let mut batch = Vec::new();
-    let (glyph_type, _) = &types;
     let flush = |batch: &[Bound<'py, PyAny>]| {
         let result = (|| {
             let number = page
@@ -332,7 +286,7 @@ pub(crate) fn assemble_page_glyphs<'py>(
             result => result,
         }
     };
-    for leaf in page_leaves(roots, &types, walk)? {
+    for leaf in leaves {
         let leaf = leaf?;
         if leaf.get_type_ptr() == glyph_type.as_ptr().cast() {
             batch.push(leaf);
