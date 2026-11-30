@@ -35,24 +35,10 @@ except ImportError:
 else:
     _gutter_cut = gutter_cut
 
-try:
-    from ._native import layout_function_code
-except ImportError:
-    _function_code = None
-else:
-    _function_code = (
-        layout_function_code
-        if sys.implementation.name == "cpython"
-        else None
-    )
-
 _select_cells = True
 _assign_cells = True
 _use_gutter = True
 _GUTTER_BUILTINS = ("abs", "len", "list", "max", "min", "sorted", "sum", "zip")
-_checked_median: CodeType | None = None
-
-
 def _median_reference(data: Iterable[float]) -> float:
     # Compile the supported stdlib body with this interpreter. The admission
     # check compares its instructions, and never calls this function.
@@ -67,6 +53,18 @@ def _median_reference(data: Iterable[float]) -> float:
         return (data[i - 1] + data[i]) / 2
 
 
+try:
+    from ._native import LayoutMedian
+except ImportError:
+    _median_gate = None
+else:
+    _median_gate = (
+        LayoutMedian(_median_reference, FunctionType, CodeType)
+        if sys.implementation.name == "cpython"
+        else None
+    )
+
+
 def _builtin(function: object, module: ModuleType, name: str) -> bool:
     # These fields on an exact built-in function cannot be reassigned or
     # copied onto an ordinary Python wrapper.
@@ -75,9 +73,8 @@ def _builtin(function: object, module: ModuleType, name: str) -> bool:
 
 
 def _stock_median() -> bool:
-    global _checked_median
-    median, function_code = layout.median, _function_code
-    if (function_code is None or type(statistics) is not ModuleType or median is not layout._PYTHON_MEDIAN
+    median, gate = layout.median, _median_gate
+    if (gate is None or type(statistics) is not ModuleType or median is not layout._PYTHON_MEDIAN
             or type(median) is not FunctionType):
         return False
     namespace, intrinsics = median.__globals__, getattr(median, "__builtins__", None)
@@ -86,29 +83,7 @@ def _stock_median() -> bool:
             or not _builtin(intrinsics.get("sorted"), builtins, "sorted")
             or not _builtin(intrinsics.get("len"), builtins, "len")):
         return False
-    code = function_code(median, FunctionType, CodeType)
-    if code is None:
-        return False
-    if code is _checked_median:
-        return True
-    reference = function_code(_median_reference, FunctionType, CodeType)
-    if reference is None:
-        return False
-    # The leading constant is the unused docstring. Match the actually
-    # referenced constants, globals, calling convention and exception table.
-    constants = code.co_consts[1:]
-    names = code.co_names
-    if (code.co_code != reference.co_code or code.co_flags != 3
-            or code.co_argcount != 1 or code.co_kwonlyargcount or code.co_posonlyargcount
-            or code.co_stacksize != reference.co_stacksize or code.co_nlocals != 3
-            or code.co_freevars or code.co_cellvars or code.co_exceptiontable
-            or tuple(map(type, names)) != (str, str, str)
-            or names != ("sorted", "len", "StatisticsError")
-            or tuple(map(type, constants)) != (int, str, int, int)
-            or constants != (0, "no median for empty data", 2, 1)):
-        return False
-    _checked_median = code
-    return True
+    return gate.matches(median)
 
 
 def _stock_dependencies() -> bool:

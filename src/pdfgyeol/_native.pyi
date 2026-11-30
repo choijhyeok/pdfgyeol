@@ -16,9 +16,10 @@ class LinePage:
         self, subset: list[TextFragment] | tuple[TextFragment, ...], clock: Callable[[], int],
     ) -> tuple[list[list[int]], int, int] | None: ...
 
-def layout_function_code(
-    function: object, function_type: type[FunctionType], code_type: type[CodeType],
-) -> CodeType | None: ...
+class LayoutMedian:
+    def __init__(self, reference: FunctionType, function_type: type[FunctionType],
+                 code_type: type[CodeType]) -> None: ...
+    def matches(self, median: FunctionType) -> bool: ...
 
 def prepare_line_page(
     fragments: tuple[TextFragment, ...], tolerance: float,

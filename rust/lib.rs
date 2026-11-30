@@ -545,10 +545,7 @@ fn prepare_dispatch(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(
-        layout_function::layout_function_code,
-        module
-    )?)?;
+    module.add_class::<layout_function::LayoutMedian>()?;
     module.add_function(wrap_pyfunction!(gutter::gutter_cut, module)?)?;
     module.add_class::<line_groups::LinePage>()?;
     module.add_function(wrap_pyfunction!(line_groups::prepare_line_page, module)?)?;
