@@ -58,6 +58,22 @@ fn function_code<'py>(
     }
 }
 
+#[pyfunction]
+pub(crate) fn paint_codes<'py>(
+    functions: &Bound<'py, PyTuple>,
+    function_type: &Bound<'py, PyType>,
+    code_type: &Bound<'py, PyType>,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    let mut codes = Vec::with_capacity(functions.len());
+    for function in functions {
+        let Some(code) = function_code(&function, function_type, code_type) else {
+            return Ok(None);
+        };
+        codes.push(code);
+    }
+    PyTuple::new(functions.py(), codes).map(Some)
+}
+
 fn compatible(code: &Bound<'_, PyAny>, template: &Bound<'_, PyAny>) -> PyResult<bool> {
     const PLAIN: i64 = 3; // CO_OPTIMIZED | CO_NEWLOCALS
     const HAS_DOCSTRING: i64 = 0x0400_0000;

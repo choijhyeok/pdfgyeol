@@ -4,7 +4,7 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Callable, cast
 
-from pdfminer import settings
+from pdfminer import converter, settings
 from pdfminer.cmapdb import IdentityCMap
 from pdfminer.layout import LTChar, LTLine
 from pdfminer.pdfcolor import PDFColorSpace
@@ -17,6 +17,8 @@ from pdfminer.pdftypes import stream_value
 from pdfminer.psparser import KWD, LIT
 from pdfminer.utils import Matrix, PathSegment, Point, Rect
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
+
+from ._rect_paint import prepare_rectangle
 
 if TYPE_CHECKING:
     from ._native import ContentDispatch
@@ -90,6 +92,7 @@ _TEXT_LOGGERS = (logging.getLogger("pdfminer.cmapdb"), logging.getLogger("pdfmin
 _HORIZONTAL_FONTS = (PDFCIDFont, PDFTrueTypeFont, PDFType1Font)
 _MAX_TEXT_RUN = 4096
 _MAX_CACHED_GLYPHS = 4096
+_USE_NATIVE_CLOSED_RECT = True
 _OPERATORS: dict[str, _Operator] = {
     name.removeprefix("do_").replace("_a", "*").replace("_w", '"').replace("_q", "'"):
         (method, method.__code__.co_argcount - 1)
@@ -167,6 +170,7 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
             return
         plan = None
         closed = False
+        rect_candidate = False
         if type(path) is list:
             length = len(path)
             closed = length == 3 and path[2] == ("h",)
@@ -177,11 +181,24 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                         plan = _straight_line(self.ctm, move, line)
                     except (TypeError, OverflowError):
                         pass
+            elif length in (5, 6) and _USE_NATIVE_CLOSED_RECT:
+                rect_candidate = type(self) is NativePageAggregator
         if plan is None:
             # Compound paths recursively call this override. Keep their
             # children in stock rendering once the parent is declined.
             self._stock_painting = True
             try:
+                if rect_candidate and type(path) is list:
+                    rectangle = prepare_rectangle(self, path)
+                    if rectangle is not None:
+                        bbox, transformed = rectangle
+                        rect = converter.LTRect(  # type: ignore[attr-defined]
+                            gstate.linewidth, bbox, stroke, fill, evenodd,
+                            gstate.scolor, gstate.ncolor, transformed, gstate.dash,
+                        )
+                        self.cur_item.add(rect)
+                        self.tag_cur_item()
+                        return
                 super().paint_path(gstate, stroke, fill, evenodd, path)
             finally:
                 self._stock_painting = False

@@ -2,6 +2,7 @@ from collections.abc import Callable, Iterator
 from types import CodeType, FunctionType
 from typing import Any
 from pdfminer.layout import LTChar, LTItem, LTLine
+from pdfminer.utils import PathSegment as PDFPathSegment
 from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
@@ -88,6 +89,14 @@ def straight_line(
     tuple[float, float], tuple[float, float],
     tuple[float, float, float, float], float, float,
 ] | None: ...
+
+def closed_rectangle(
+    matrix: object, path: list[PDFPathSegment],
+) -> tuple[tuple[float, float, float, float], list[PDFPathSegment]] | None: ...
+
+def paint_codes(
+    functions: tuple[object, ...], function_type: type, code_type: type,
+) -> tuple[object, ...] | None: ...
 
 def assemble_glyphs(
     glyphs: list[LTChar],

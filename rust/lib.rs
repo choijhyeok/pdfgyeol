@@ -558,5 +558,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_batch_glyph_assembler", module.getattr("assemble_glyphs")?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_page_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(lines::assemble_lines, module)?)?;
-    module.add_function(wrap_pyfunction!(vector::straight_line, module)?)
+    module.add_function(wrap_pyfunction!(vector::straight_line, module)?)?;
+    module.add_function(wrap_pyfunction!(vector::closed_rectangle, module)?)?;
+    module.add_function(wrap_pyfunction!(layout_function::paint_codes, module)?)
 }
