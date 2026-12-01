@@ -113,6 +113,25 @@ def test_rust_content_operands_match_pdfminer() -> None:
     assert _typed(batches) == _typed(_stock_batches(OPERAND_CONTENT))
 
 
+def test_numeric_scan_preserves_types_at_boundaries_and_eof() -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+    long_zero = b"-" + b"0" * 63
+    content = (
+        b"+0007 -0 999999999999999999 -999999999999999999 "
+        b"9223372036854775807 -9223372036854775808 "
+        b"9223372036854775808. -9223372036854775809.5 -0.0 " + long_zero
+    )
+    expected = [
+        7, 0, 999999999999999999, -999999999999999999,
+        2**63 - 1, -(2**63), float("9223372036854775808."),
+        float("-9223372036854775809.5"), -0.0, 0,
+    ]
+    for lexer in (native.parse_content, native.prepare_content):
+        batches = lexer(content, LIT, KWD)
+        assert batches is not None
+        assert _typed(list(batches)) == _typed([(expected, None)])
+
+
 def test_content_cursor_keeps_operands_and_original_lexer_errors() -> None:
     native = pytest.importorskip("pdfgyeol._native")
     events = []
@@ -385,7 +404,9 @@ def test_exact_dispatch_keeps_tuples_for_nonfunction_callables() -> None:
 
 @pytest.mark.parametrize("number", [
     b"9223372036854775808", b"-9223372036854775809", b"0." + b"1" * 63, b"1e2", b"1.2.3",
-], ids=["positive-overflow", "negative-overflow", "over-width", "exponent", "second-period"])
+    b"+" + b"0" * 64, b"-",
+], ids=["positive-overflow", "negative-overflow", "over-width", "exponent", "second-period",
+        "over-width-integer", "bare-sign"])
 def test_numeric_dispatch_declines_whole_stream_before_call(number: bytes) -> None:
     native = pytest.importorskip("pdfgyeol._native")
     calls = []
