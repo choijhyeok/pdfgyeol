@@ -274,12 +274,17 @@ class _Groups:
     def _project(self, items: list[TextFragment] | tuple[TextFragment, ...],
                  config: LayoutConfig, stock: layout._GroupLines) -> list[list[TextFragment]]:
         groups = self.prepared.groups
-        project = _project_line_groups
-        if project is not None:
-            projected = project(groups, items)
-            if projected is not False:
-                return stock(items, config) if projected is None else projected
-        indices = groups(items)
+        try:
+            project = _project_line_groups
+            projected = project(groups, items, self) if project is not None else False
+            if projected is False:
+                indices = groups(items)
+        finally:
+            # The old call expression released a temporary callable before
+            # projecting its indices or invoking the stock fallback.
+            del groups
+        if projected is not False:
+            return stock(items, config) if projected is None else projected
         if indices is None:
             return stock(items, config)
         return [[items[index] for index in group] for group in indices]

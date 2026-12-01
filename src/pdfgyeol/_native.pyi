@@ -27,7 +27,7 @@ def prepare_line_page(
     types: tuple[type[TextFragment], type[BBox], type[TextStyle]],
 ) -> LinePage | None: ...
 
-def project_line_groups(method: object, subset: list[TextFragment] | tuple[TextFragment, ...],
+def project_line_groups(method: object, subset: list[TextFragment] | tuple[TextFragment, ...], owner: object,
                         ) -> list[list[TextFragment]] | Literal[False] | None: ...
 
 def gutter_cut(items: list[_Item], minimum: int, item_type: type[_Item],

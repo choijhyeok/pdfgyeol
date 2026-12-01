@@ -32,9 +32,10 @@ def test_project_line_groups_preserves_objects_and_the_index_api(monkeypatch):
     choices = []
     project = native.project_line_groups
 
-    def record(method, items):
-        result = project(method, items)
+    def record(method, items, owner):
+        result = project(method, items, owner)
         assert method.__self__ is prepared
+        assert owner is projected
         assert result is not False
         choices.append(items)
         return result
@@ -103,6 +104,65 @@ def test_project_line_groups_decline_passes_the_same_input_to_stock():
     assert events == ["stock"]
 
 
+def test_project_line_groups_releases_a_temporary_callable_before_projection():
+    events = []
+    item = text("first", 0, 1, 1, 2, 4)
+
+    class Index:
+        def __index__(self):
+            events.append("index")
+            return 0
+
+    class Callback:
+        def __call__(self, items):
+            events.append("call")
+            return [[Index()]]
+
+        def __del__(self):
+            events.append("release")
+
+    class Alternate:
+        @property
+        def groups(self):
+            events.append("resolve")
+            return Callback()
+
+    wrapped = _native_layout._Groups(Alternate(), (item,), 2)
+    assert wrapped._project([item], LayoutConfig(), layout._line_groups) == [[item]]
+    assert events == ["resolve", "call", "release", "index"]
+
+
+def test_project_line_groups_keeps_temporary_native_receiver_release_before_projection():
+    events = []
+
+    class Observed(TextFragment):
+        def __del__(self):
+            if self.id == "drop":
+                events.append("release")
+                items[0] = replacement
+
+    style = TextStyle("Helvetica", 8, True, None, None)
+    bbox = BBox(1, 1, 2, 4)
+
+    def observed(name):
+        return Observed(name, "page", 1, 0, name, bbox, style, (1, 0, 0, 1, 0, 0), 1)
+
+    item, replacement = observed("keep"), observed("replacement")
+    items = [item]
+
+    class Alternate:
+        @property
+        def groups(self):
+            events.append("resolve")
+            return native.prepare_line_page((item, observed("drop")), 2,
+                                            (Observed, BBox, TextStyle)).groups
+
+    wrapped = _native_layout._Groups(Alternate(), (item,), 2)
+    result = wrapped._project(items, LayoutConfig(), layout._line_groups)
+    assert result[0][0] is replacement
+    assert events == ["resolve", "release"]
+
+
 def test_project_line_groups_does_not_capture_a_replaced_descriptor_at_import():
     script = """
 from pdfgyeol import _native
@@ -126,7 +186,7 @@ wrapped = _native_layout._Groups(prepared, (), 2)
 assert wrapped._project([], LayoutConfig(), None) == [[]]
 assert events == ["resolve", "call"]
 _native.LinePage.groups = original
-assert _native.project_line_groups(prepared.groups, []) == []
+assert _native.project_line_groups(prepared.groups, [], wrapped) == []
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 

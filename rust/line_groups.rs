@@ -6,7 +6,7 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCFunction, PyFloat, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyCFunction, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType};
 use pyo3::{ffi, intern};
 
 const MAX_FRAGMENTS: usize = 262_144;
@@ -428,6 +428,7 @@ impl LinePage {
 pub(crate) fn project_line_groups(
     method: &Bound<'_, PyAny>,
     subset: &Bound<'_, PyAny>,
+    owner: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     let py = method.py();
     let unrecognized = || PyBool::new(py, false).to_owned().into_any().unbind();
@@ -448,6 +449,31 @@ pub(crate) fn project_line_groups(
     let Some(receiver) = receiver.and_then(|value| value.cast_into_exact::<LinePage>().ok()) else {
         return Ok(unrecognized());
     };
+    // A descriptor can return a bound method on a temporary LinePage. Its
+    // release in the stock call may run effects before Python projects the
+    // indices. Admit only a receiver held by the current _Groups instance.
+    // The generic dict getter bypasses Python __dict__ descriptors.
+    let namespace = unsafe {
+        Bound::from_owned_ptr_or_err(
+            py,
+            ffi::PyObject_GenericGetDict(owner.as_ptr(), std::ptr::null_mut()),
+        )
+    };
+    let Ok(namespace) = namespace else {
+        return Ok(unrecognized());
+    };
+    let Ok(namespace) = namespace.cast_into_exact::<PyDict>() else {
+        return Ok(unrecognized());
+    };
+    // Read the interned field by identity so custom keys cannot run lookup hooks.
+    let prepared = intern!(py, "prepared");
+    if namespace.len() > 8
+        || !namespace
+            .iter()
+            .any(|(key, stored)| key.is(prepared) && stored.is(&receiver))
+    {
+        return Ok(unrecognized());
+    }
     let page = receiver.try_borrow()?;
     Ok(match page.fragment_groups(subset)? {
         Some(groups) => groups.into_any().unbind(),
