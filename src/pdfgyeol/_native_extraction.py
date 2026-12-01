@@ -18,7 +18,7 @@ from pdfminer.psparser import KWD, LIT
 from pdfminer.utils import Matrix, PathSegment, Point, Rect
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
-from ._rect_paint import prepare_rectangle
+from ._rect_paint import _INT, _LIST, _STR, _TUPLE, _TYPE, prepare_rectangle
 
 if TYPE_CHECKING:
     from ._native import ContentDispatch
@@ -170,7 +170,7 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
             return
         plan = None
         closed = False
-        rect_candidate = False
+        rect_path = None
         if type(path) is list:
             length = len(path)
             closed = length == 3 and path[2] == ("h",)
@@ -181,18 +181,20 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                         plan = _straight_line(self.ctm, move, line)
                     except (TypeError, OverflowError):
                         pass
-            elif length in (5, 6) and _USE_NATIVE_CLOSED_RECT and type(self) is NativePageAggregator:
+            elif (
+                _USE_NATIVE_CLOSED_RECT and _TYPE(length) is _INT and length in (5, 6)
+                and _TYPE(self) is NativePageAggregator and _TYPE(path) is _LIST and path.__len__() == length
+            ):
                 tail = path[-1]
-                rect_candidate = (
-                    type(tail) is tuple and tail.__len__() == 1 and type(tail[0]) is str and tail[0] == "h"
-                )
+                if _TYPE(tail) is _TUPLE and tail.__len__() == 1 and _TYPE(tail[0]) is _STR and tail[0] == "h":
+                    rect_path = path
         if plan is None:
             # Compound paths recursively call this override. Keep their
             # children in stock rendering once the parent is declined.
             self._stock_painting = True
             try:
-                if rect_candidate and type(path) is list:
-                    rectangle = prepare_rectangle(self, path)
+                if rect_path is not None:
+                    rectangle = prepare_rectangle(self, rect_path)
                     if rectangle is not None:
                         factory, bbox, transformed = rectangle
                         rect = factory(

@@ -1,5 +1,7 @@
 """Differentials for direct closed rectangle painting in the public extractor."""
 
+import builtins
+import sys
 from importlib.metadata import version
 
 import pytest
@@ -200,3 +202,116 @@ def test_closed_rectangle_defers_before_observable_hook(paint, hook, monkeypatch
         assert events == [True]
         assert len(device.cur_item._objs) == 0
         assert device._stock_painting is False
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("name", ["all", "sorted", "repr", "zip", "type"])
+def test_closed_rectangle_does_not_call_extra_builtins(paint, monkeypatch, name, warm):
+    nx, kernel = paint
+    device = _device(nx, (1, 0, 0, 1, 0, 0))
+    state, path = PDFGraphicState(), _closed()
+    monkeypatch.setattr(kernel, "_codes", ())
+    if warm:
+        assert kernel.prepare_rectangle(device, path) is not None
+    original = getattr(builtins, name)
+    calls = []
+    results = []
+    for enabled in (False, True):
+        monkeypatch.setattr(nx, "_USE_NATIVE_CLOSED_RECT", enabled)
+        calls.clear()
+
+        def replacement(*args, **kwargs):
+            calls.append((args, kwargs))
+            return original(*args, **kwargs)
+
+        # Restore type immediately so pytest and the comparison use stock builtins.
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, name, replacement)
+            device.paint_path(state, True, False, False, path)
+        results.append(([len(args) for args, _ in calls], _typed(device.cur_item._objs[-1].__dict__)))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("name", ["type", "len"])
+def test_closed_rectangle_does_not_speculate_on_replaced_path_checks(paint, monkeypatch, name):
+    nx, _ = paint
+    lookups = []
+
+    class Path(list):
+        def __getitem__(self, index):
+            lookups.append(index)
+            return super().__getitem__(index)
+
+    path = Path(_closed()) if name == "type" else []
+    original = getattr(builtins, name)
+    replacement = list if name == "type" else 5
+    state = PDFGraphicState()
+    results = []
+    for enabled in (False, True):
+        monkeypatch.setattr(nx, "_USE_NATIVE_CLOSED_RECT", enabled)
+        device = _device(nx, (1, 0, 0, 1, 0, 0))
+        lookups.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, name, lambda *args: replacement if args.__len__() == 1 and args[0] is path
+                          else original(*args))
+            device.paint_path(state, True, False, False, path)
+        results.append((list(lookups), _typed([obj.__dict__ for obj in device.cur_item._objs])))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("kind", ["trace", "profile", "monitoring"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_closed_rectangle_defers_before_observing_stock_paint(paint, monkeypatch, kind, raises):
+    nx, kernel = paint
+    device = _device(nx, (1, 0, 0, 1, 0, 0))
+    state, path = PDFGraphicState(), _closed()
+    # Warm admission first, then observe the exact code that native skips.
+    assert kernel.prepare_rectangle(device, path) is not None
+    target = converter.PDFLayoutAnalyzer.paint_path.__code__
+    stop = LookupError(kind)
+    observed = []
+
+    def callback(code, _offset):
+        observed.append(code)
+        if raises:
+            raise stop
+
+    def watch(frame, event, _arg):
+        if frame.f_code is target and event == "call":
+            callback(target, 0)
+
+    def unexpected(*_args):
+        pytest.fail("native geometry ran while stock paint was observed")
+
+    monkeypatch.setattr(kernel, "closed_rectangle", unexpected)
+    monitoring = getattr(sys, "monitoring", None)
+    if kind == "monitoring":
+        if monitoring is None:
+            pytest.skip("requires CPython code-local monitoring")
+        event = monitoring.events.PY_START
+        tool = 4
+        monitoring.use_tool_id(tool, "pdfgyeol test")
+        monitoring.register_callback(tool, event, callback)
+        monitoring.set_local_events(tool, target, event)
+    elif kind == "trace":
+        sys.settrace(watch)
+    else:
+        sys.setprofile(watch)
+    failure = None
+    try:
+        for _ in range(3):
+            device.paint_path(state, True, True, False, path)
+    except LookupError as error:
+        failure = error
+    finally:
+        if kind == "monitoring":
+            monitoring.set_local_events(tool, target, 0)
+            monitoring.register_callback(tool, event, None)
+            monitoring.free_tool_id(tool)
+        elif kind == "trace":
+            sys.settrace(None)
+        else:
+            sys.setprofile(None)
+    assert failure is (stop if raises else None)
+    assert observed == [target] * (1 if raises else 3)
+    assert len(device.cur_item._objs) == (0 if raises else 3)

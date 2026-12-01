@@ -6,7 +6,7 @@ import builtins
 import sys
 from hashlib import sha256
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pdfminer import converter
 from pdfminer.layout import LTRect
@@ -22,27 +22,36 @@ except ImportError:
     closed_rectangle = paint_codes = None  # type: ignore[assignment]
 
 
-def _code_shape(value: object) -> object:
-    if type(value) is CodeType:
+_TYPE: Any = ().__class__.__class__
+_TUPLE: type[tuple[Any, ...]] = ().__class__
+_DICT: type[dict[Any, Any]] = {}.__class__
+_LIST: type[list[Any]] = [].__class__
+_INT = (0).__class__
+_STR = "".__class__
+_CODE_VALUE_ERROR = ValueError
+
+
+def _code_shape(value: Any, order: BuiltinFunctionType, set_type: type, slice_type: type) -> object:
+    kind = _TYPE(value)
+    if kind is CodeType:
         return (
             "code", value.co_code, value.co_exceptiontable, value.co_flags, value.co_argcount,
             value.co_posonlyargcount, value.co_kwonlyargcount, value.co_nlocals,
             value.co_stacksize, value.co_names, value.co_varnames, value.co_freevars,
-            value.co_cellvars, _code_shape(value.co_consts),
+            value.co_cellvars, _code_shape(value.co_consts, order, set_type, slice_type),
         )
-    if type(value) is tuple:
-        return "tuple", tuple(_code_shape(item) for item in value)
-    if type(value) is frozenset and all(type(item) is str for item in value):
-        return "set", tuple(sorted(value))
-    if type(value) is slice:
-        return "slice", _code_shape((value.start, value.stop, value.step))
-    if value is None or type(value) in (str, int, bytes, bool):
+    if kind is _TUPLE:
+        return "tuple", _TUPLE(_code_shape(item, order, set_type, slice_type) for item in value)
+    if kind is set_type:
+        for item in value:
+            if _TYPE(item) is not _STR:
+                raise _CODE_VALUE_ERROR("unsupported code constant")
+        return "set", _TUPLE(order(value))
+    if kind is slice_type:
+        return "slice", _code_shape((value.start, value.stop, value.step), order, set_type, slice_type)
+    if value is None or kind is _STR or kind is _INT or kind is b"".__class__ or kind is True.__class__:
         return value
-    raise ValueError("unsupported code constant")
-
-
-def _code_digest(code: object) -> str:
-    return sha256(repr(_code_shape(code)).encode()).hexdigest()
+    raise _CODE_VALUE_ERROR("unsupported code constant")
 
 
 # Instruction/constant signatures of the audited dependency's wrapper,
@@ -75,19 +84,53 @@ _SIGNATURES = {
     ),
 }
 _codes: tuple[object, ...] = ()
-_PLAIN_BUILTINS = {"str": type(""), "float": type(0.0)}
+_PLAIN_BUILTINS = {"str": _STR, "float": (0.0).__class__}
 
 
-def _builtin_type(value: object, name: str) -> bool:
-    return (type(value) is type and value.__module__ == "builtins"
+def _builtin_type(value: Any, name: str) -> bool:
+    return (_TYPE(value) is _TYPE and value.__module__ == "builtins"
             and value.__name__ == name and not (value.__flags__ & (1 << 9)))
 
 
-def _dependencies_are_stock(wrapper: object, analyzer: object) -> bool:
+def _builtin_function(value: Any, owner: ModuleType, name: str) -> bool:
+    return (_TYPE(value) is BuiltinFunctionType and value.__self__ is owner
+            and value.__name__ == name)
+
+
+def _tracing_active() -> bool:
+    profile: Any = sys.__dict__.get("getprofile")
+    trace: Any = sys.__dict__.get("gettrace")
+    return (not _builtin_function(profile, sys, "getprofile")
+            or not _builtin_function(trace, sys, "gettrace")
+            or profile() is not None or trace() is not None)
+
+
+def _monitoring_active(codes: tuple[object, ...]) -> bool:
+    monitoring: Any = sys.__dict__.get("monitoring")
+    if monitoring is None and sys.version_info[:2] == (3, 11):
+        return False
+    if _TYPE(monitoring) is not ModuleType:
+        return True
+    events = monitoring.__dict__.get("get_events")
+    local = monitoring.__dict__.get("get_local_events")
+    if (not _builtin_function(events, monitoring, "get_events")
+            or not _builtin_function(local, monitoring, "get_local_events")):
+        return True
+    # CPython 3.12 can still deliver local events after free_tool_id().
+    for tool in (0, 1, 2, 3, 4, 5):
+        if events(tool):
+            return True
+        for code in codes:
+            if local(tool, code):
+                return True
+    return False
+
+
+def _dependencies_are_stock(wrapper: Any, analyzer: Any) -> bool:
     global _codes
     sigs = _SIGNATURES.get(sys.version_info[:2])
-    if (sigs is None or paint_codes is None or type(wrapper) is not FunctionType
-            or type(analyzer) is not FunctionType or not wrapper.__closure__
+    if (sigs is None or paint_codes is None or _TYPE(wrapper) is not FunctionType
+            or _TYPE(analyzer) is not FunctionType or not wrapper.__closure__
             or analyzer.__globals__ is not converter.__dict__):
         return False
     try:
@@ -96,30 +139,45 @@ def _dependencies_are_stock(wrapper: object, analyzer: object) -> bool:
     except ValueError:
         return False
     names = analyzer.__globals__
-    intrinsics = analyzer.__builtins__  # type: ignore[attr-defined, unused-ignore]
-    wrapper_builtins = wrapper.__builtins__  # type: ignore[attr-defined, unused-ignore]
-    if (type(intrinsics) is not dict or type(wrapper_builtins) is not dict
+    intrinsics = analyzer.__builtins__
+    wrapper_builtins = wrapper.__builtins__
+    if (_TYPE(intrinsics) is not _DICT or _TYPE(wrapper_builtins) is not _DICT
             or "super" in wrapper.__globals__ or not _builtin_type(wrapper_builtins.get("super"), "super")
-            or names.get("LTRect") is not LTRect or type(LTRect) is not type
+            or names.get("LTRect") is not LTRect or _TYPE(LTRect) is not _TYPE
             or "Point" not in names or "PathSegment" not in names):
         return False
     for name, original in _PLAIN_BUILTINS.items():
         if name in names or intrinsics.get(name) is not original:
             return False
     length = intrinsics.get("len")
-    if ("len" in names or type(length) is not BuiltinFunctionType
-            or length.__self__ is not builtins or length.__name__ != "len"
+    if ("len" in names or not _builtin_function(length, builtins, "len")
             or "zip" in names or not _builtin_type(intrinsics.get("zip"), "zip")):
         return False
     codes = paint_codes((wrapper, analyzer, names.get("apply_matrix_pt"), names.get("cast")), FunctionType, CodeType)
-    if codes is None:
+    if codes is None or _monitoring_active(codes):
         return False
-    if _codes and all(previous is current for previous, current in zip(_codes, codes, strict=True)):
+    if (_codes and _codes[0] is codes[0] and _codes[1] is codes[1]
+            and _codes[2] is codes[2] and _codes[3] is codes[3]):
         return True
+    # These operations see only exact primitive code constants. A replaced
+    # builtin must never run as part of checking the dependency's signature.
+    scope = builtins.__dict__
+    order: Any = scope.get("sorted")
+    represent: Any = scope.get("repr")
+    set_type: Any = scope.get("frozenset")
+    slice_type: Any = scope.get("slice")
+    if (not _builtin_function(order, builtins, "sorted")
+            or not _builtin_function(represent, builtins, "repr")
+            or not _builtin_type(set_type, "frozenset") or not _builtin_type(slice_type, "slice")):
+        return False
     try:
-        if tuple(_code_digest(code) for code in codes) != sigs:
+        digests = _TUPLE(
+            sha256(represent(_code_shape(code, order, set_type, slice_type)).encode()).hexdigest()
+            for code in codes
+        )
+        if digests != sigs:
             return False
-    except ValueError:
+    except _CODE_VALUE_ERROR:
         return False
     _codes = codes
     return True
@@ -128,8 +186,10 @@ def _dependencies_are_stock(wrapper: object, analyzer: object) -> bool:
 def prepare_rectangle(
     device: NativePageAggregator, path: list[PathSegment],
 ) -> tuple[type[LTRect], Rect, list[PathSegment]] | None:
-    cls = type(device)
-    if closed_rectangle is None or type(converter) is not ModuleType or type(cls) is not type:
+    if closed_rectangle is None or _tracing_active() or _TYPE(converter) is not ModuleType:
+        return None
+    cls = _TYPE(device)
+    if _TYPE(cls) is not _TYPE:
         return None
     scope = converter.__dict__
     mro = cls.__mro__
