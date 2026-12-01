@@ -7,7 +7,7 @@ import math
 import statistics
 import sys
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from math import isfinite
 from types import BuiltinFunctionType, CodeType, FunctionType, MemberDescriptorType, ModuleType
 from typing import TYPE_CHECKING
@@ -19,7 +19,7 @@ from .models import BBox, Page, TextFragment, TextStyle, _BBOX_INIT, _BBOX_VALUE
 if TYPE_CHECKING:
     from statistics import StatisticsError
 
-    from ._native import LinePage
+    from ._native import LineGroupUnobserved, LinePage
 
 try:
     from ._native import prepare_line_page
@@ -36,11 +36,23 @@ else:
     _gutter_cut = gutter_cut
 
 try:
-    from ._native import project_line_groups
+    from ._native import LineGroupUnobserved, project_line_groups
 except ImportError:
     _project_line_groups = None
 else:
     _project_line_groups = project_line_groups
+
+_group_unobserved: LineGroupUnobserved | bool = False
+_group_weakref_count: Callable[[object], int] | None = None
+if _project_line_groups is not None and sys.implementation.name == "cpython":
+    import _weakref
+
+    _type = ().__class__.__class__
+    _count = _weakref.__dict__.get("getweakrefcount") if _type(_weakref) is ModuleType else None
+    if (_count is not None and _type(_count) is BuiltinFunctionType
+            and _count.__self__ is _weakref and _count.__name__ == "getweakrefcount"):
+        _group_weakref_count = _count
+        _group_unobserved = LineGroupUnobserved(sys)
 
 _select_cells = True
 _assign_cells = True
@@ -276,7 +288,11 @@ class _Groups:
         groups = self.prepared.groups
         try:
             project = _project_line_groups
-            projected = project(groups, items, self) if project is not None else False
+            weakref_count = _group_weakref_count
+            # A watched bound callable must be released before any indexing.
+            projected = (project(groups, items, self)
+                         if project is not None and _group_unobserved
+                         and weakref_count is not None and not weakref_count(groups) else False)
             if projected is False:
                 indices = groups(items)
         finally:

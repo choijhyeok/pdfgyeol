@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import replace
 import subprocess
 import sys
+import weakref
 
 import pytest
 
@@ -161,6 +162,119 @@ def test_project_line_groups_keeps_temporary_native_receiver_release_before_proj
     result = wrapped._project(items, LayoutConfig(), layout._line_groups)
     assert result[0][0] is replacement
     assert events == ["resolve", "release"]
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_project_line_groups_releases_watched_native_method_before_indexing(monkeypatch, clear):
+    a = text("a", 0, 1, 1, 2, 4)
+    b = text("b", 1, 3, 1, 4, 4)
+    items = [a, b]
+    owner = _native_layout._Groups(prepare(items), tuple(items), 2)
+    descriptor = native.LinePage.groups
+    events = []
+    watches = []
+
+    def released(_ref):
+        events.append("release")
+        if clear:
+            items.clear()
+        else:
+            items.reverse()
+
+    class Observed:
+        def __get__(self, receiver, cls):
+            events.append("resolve")
+            method = descriptor.__get__(receiver, cls)
+            watches.append(weakref.ref(method, released))
+            return method
+
+    monkeypatch.setattr(native.LinePage, "groups", Observed())
+    if clear:
+        with pytest.raises(IndexError, match="list index out of range"):
+            owner._project(items, LayoutConfig(), layout._line_groups)
+    else:
+        groups = owner._project(items, LayoutConfig(), layout._line_groups)
+        assert groups[0][0] is b and groups[0][1] is a
+    assert events == ["resolve", "release"]
+
+
+@pytest.mark.parametrize("mode", ["profile", "global", "local"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_project_line_groups_preserves_observed_groups_call(mode, raises):
+    item = text("a", 0, 1, 1, 2, 4)
+    prepared = prepare((item,))
+    owner = _native_layout._Groups(prepared, (item,), 2)
+    config = LayoutConfig()
+    target = _native_layout._Groups._project.__code__
+    calls = []
+    stop = LookupError("observed groups")
+    monitoring = getattr(sys, "monitoring", None)
+    if mode != "profile" and monitoring is None:
+        pytest.skip("CPython monitoring requires Python 3.12")
+
+    def observe(function):
+        calls.append(function)
+        if raises:
+            raise stop
+
+    def profile(frame, event, function):
+        if event == "c_call" and frame.f_code is target:
+            observe(function)
+
+    def monitor(code, offset, function, first):
+        if code is target:
+            observe(function)
+
+    if mode == "profile":
+        sys.setprofile(profile)
+    else:
+        tool, event = 4, monitoring.events.CALL
+        monitoring.use_tool_id(tool, "pdfgyeol group call")
+        monitoring.register_callback(tool, event, monitor)
+        if mode == "global":
+            monitoring.set_events(tool, event)
+        else:
+            monitoring.set_local_events(tool, target, event)
+    caught = None
+    groups = None
+    try:
+        groups = owner._project([item], config, layout._line_groups)
+    except LookupError as error:
+        caught = error
+    finally:
+        if mode == "profile":
+            sys.setprofile(None)
+        else:
+            if mode == "global":
+                monitoring.set_events(tool, 0)
+            else:
+                monitoring.set_local_events(tool, target, 0)
+            monitoring.register_callback(tool, event, None)
+            monitoring.free_tool_id(tool)
+    assert caught is (stop if raises else None)
+    assert len(calls) == 1
+    recorded = calls[0]
+    assert recorded is native.LinePage.groups or (
+        recorded.__self__ is prepared and recorded.__name__ == "groups"
+    )
+    assert groups == (None if raises else [[item]])
+
+
+def test_project_line_groups_leaves_traced_projection_to_python(monkeypatch):
+    item = text("a", 0, 1, 1, 2, 4)
+    owner = _native_layout._Groups(prepare((item,)), (item,), 2)
+
+    def unexpected(*args):
+        pytest.fail("native projection ran under tracing")
+
+    monkeypatch.setattr(_native_layout, "_project_line_groups", unexpected)
+    config = LayoutConfig()
+    sys.settrace(lambda *_: None)
+    try:
+        groups = owner._project([item], config, layout._line_groups)
+    finally:
+        sys.settrace(None)
+    assert groups == [[item]]
 
 
 def test_project_line_groups_does_not_capture_a_replaced_descriptor_at_import():

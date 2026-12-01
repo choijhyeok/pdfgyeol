@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterator
-from types import CodeType, FunctionType
+from types import CodeType, FunctionType, ModuleType
 from typing import Any, Literal
 from pdfminer.layout import LTChar, LTItem, LTLine
 from .layout import _Item
@@ -21,6 +21,10 @@ class LayoutMedian:
     def __init__(self, reference: object, function_type: type[FunctionType],
                  code_type: type[CodeType]) -> None: ...
     def matches(self, median: FunctionType) -> bool: ...
+
+class LineGroupUnobserved:
+    def __init__(self, sys: ModuleType) -> None: ...
+    def __bool__(self) -> bool: ...
 
 def prepare_line_page(
     fragments: tuple[TextFragment, ...], tolerance: float,

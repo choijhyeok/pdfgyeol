@@ -6,7 +6,7 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCFunction, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyCFunction, PyDict, PyFloat, PyInt, PyList, PyModule, PyTuple, PyType};
 use pyo3::{ffi, intern};
 
 const MAX_FRAGMENTS: usize = 262_144;
@@ -479,6 +479,89 @@ pub(crate) fn project_line_groups(
         Some(groups) => groups.into_any().unbind(),
         None => py.None(),
     })
+}
+
+struct GroupObservers {
+    profile: Py<PyCFunction>,
+    trace: Py<PyCFunction>,
+    monitoring: Option<(Py<PyCFunction>, Py<PyCFunction>)>,
+}
+
+#[pyclass(frozen)]
+pub(crate) struct LineGroupUnobserved(Option<GroupObservers>);
+
+#[pymethods]
+impl LineGroupUnobserved {
+    #[new]
+    fn new(sys: &Bound<'_, PyModule>) -> Self {
+        Self(GroupObservers::from_sys(sys))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        // The truth-test slot adds no Python CALL/c_call event to _project.
+        self.0
+            .as_ref()
+            .is_some_and(|observers| observers.inactive(py).unwrap_or(false))
+    }
+}
+
+impl GroupObservers {
+    fn from_sys(sys: &Bound<'_, PyModule>) -> Option<Self> {
+        fn getter(module: &Bound<'_, PyModule>, name: &str) -> Option<Py<PyCFunction>> {
+            let function = module.dict().get_item(name).ok()??;
+            let function = function.cast_into_exact::<PyCFunction>().ok()?;
+            // An exact built-in's receiver and method-table name are read-only.
+            if unsafe { ffi::PyCFunction_GetSelf(function.as_ptr()) } != module.as_ptr()
+                || function.getattr("__name__").ok()?.extract::<&str>().ok()? != name
+            {
+                return None;
+            }
+            Some(function.unbind())
+        }
+
+        let monitoring = if sys.py().version_info().minor >= 12 {
+            let module = sys.dict().get_item("monitoring").ok()??;
+            let module = module.cast_into_exact::<PyModule>().ok()?;
+            Some((
+                getter(&module, "get_events")?,
+                getter(&module, "get_local_events")?,
+            ))
+        } else {
+            None
+        };
+        Some(Self {
+            profile: getter(sys, "getprofile")?,
+            trace: getter(sys, "gettrace")?,
+            monitoring,
+        })
+    }
+
+    fn inactive(&self, py: Python<'_>) -> PyResult<bool> {
+        if !self.profile.bind(py).call0()?.is_none() || !self.trace.bind(py).call0()?.is_none() {
+            return Ok(false);
+        }
+        let Some((events, local)) = &self.monitoring else {
+            return Ok(true);
+        };
+        // Use the actual Python caller, including a live code replacement.
+        // These stable-ABI getters neither call Python hooks nor emit a
+        // sys._getframe audit event.
+        let frame = unsafe { ffi::PyEval_GetFrame() };
+        if frame.is_null() {
+            return Ok(false);
+        }
+        let code = unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyFrame_GetCode(frame).cast())? };
+        let (events, local) = (events.bind(py), local.bind(py));
+        // A returned tool slot can still have local events on CPython 3.12.
+        for tool in 0_u8..6 {
+            if events.call1((tool,))?.extract::<u32>()? != 0
+                || local.call1((tool, &code))?.extract::<u32>()? != 0
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn compiled_groups_entry(py: Python<'_>) -> Option<ffi::PyCFunction> {
