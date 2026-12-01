@@ -75,7 +75,6 @@ _SIGNATURES = {
     ),
 }
 _codes: tuple[object, ...] = ()
-_PATCHED_NAMES = ("__getattribute__", "__getattr__", "ctm")
 _PLAIN_BUILTINS = {"str": type(""), "float": type(0.0)}
 
 
@@ -128,23 +127,27 @@ def _dependencies_are_stock(wrapper: object, analyzer: object) -> bool:
 
 def prepare_rectangle(
     device: NativePageAggregator, path: list[PathSegment],
-) -> tuple[Rect, list[PathSegment]] | None:
-    if closed_rectangle is None or type(converter) is not ModuleType:
+) -> tuple[type[LTRect], Rect, list[PathSegment]] | None:
+    cls = type(device)
+    if closed_rectangle is None or type(converter) is not ModuleType or type(cls) is not type:
         return None
     scope = converter.__dict__
-    mro = type(device).__mro__
-    if mro[1:4] != (
-        PDFPageAggregatorWithMarkedContent, scope.get("PDFPageAggregator"), scope.get("PDFLayoutAnalyzer"),
-    ):
+    mro = cls.__mro__
+    if (mro.__len__() < 4 or mro[1] is not PDFPageAggregatorWithMarkedContent
+            or mro[2] is not scope.get("PDFPageAggregator") or mro[3] is not scope.get("PDFLayoutAnalyzer")):
         return None
     if "paint_path" in mro[2].__dict__:
         return None
     for base in mro[:-1]:
-        if any(name in base.__dict__ for name in _PATCHED_NAMES):
+        namespace = base.__dict__
+        if "__getattribute__" in namespace or "__getattr__" in namespace or "ctm" in namespace:
             return None
     wrapper = mro[1].__dict__.get("paint_path")
     analyzer = mro[3].__dict__.get("paint_path")
     if not _dependencies_are_stock(wrapper, analyzer):
         return None
-    matrix = device.ctm
-    return closed_rectangle(matrix, path)
+    plan = closed_rectangle(device.ctm, path)
+    factory = scope.get("LTRect")
+    if plan is None or factory is not LTRect:
+        return None
+    return factory, *plan

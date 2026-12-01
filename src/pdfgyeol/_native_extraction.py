@@ -4,7 +4,7 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Callable, cast
 
-from pdfminer import converter, settings
+from pdfminer import settings
 from pdfminer.cmapdb import IdentityCMap
 from pdfminer.layout import LTChar, LTLine
 from pdfminer.pdfcolor import PDFColorSpace
@@ -183,7 +183,9 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                         pass
             elif length in (5, 6) and _USE_NATIVE_CLOSED_RECT and type(self) is NativePageAggregator:
                 tail = path[-1]
-                rect_candidate = type(tail) is tuple and len(tail) == 1 and type(tail[0]) is str and tail[0] == "h"
+                rect_candidate = (
+                    type(tail) is tuple and tail.__len__() == 1 and type(tail[0]) is str and tail[0] == "h"
+                )
         if plan is None:
             # Compound paths recursively call this override. Keep their
             # children in stock rendering once the parent is declined.
@@ -192,8 +194,8 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                 if rect_candidate and type(path) is list:
                     rectangle = prepare_rectangle(self, path)
                     if rectangle is not None:
-                        bbox, transformed = rectangle
-                        rect = converter.LTRect(  # type: ignore[attr-defined]
+                        factory, bbox, transformed = rectangle
+                        rect = factory(
                             gstate.linewidth, bbox, stroke, fill, evenodd,
                             gstate.scolor, gstate.ncolor, transformed, gstate.dash,
                         )

@@ -144,6 +144,19 @@ def test_closed_rectangle_keeps_live_graphics_add_and_tag_order(paint, monkeypat
     assert calls == [path]
 
 
+def test_closed_rectangle_rejects_user_class_binding_without_equality(paint, monkeypatch):
+    nx, _ = paint
+
+    class Replacement:
+        def __eq__(self, other):
+            raise AssertionError("stock paint never compares this binding")
+
+    monkeypatch.setattr(converter, "PDFPageAggregator", Replacement())
+    device = _device(nx, (1, 0, 0, 1, 0, 0))
+    device.paint_path(PDFGraphicState(), True, False, False, _closed())
+    assert type(device.cur_item._objs[0]) is LTRect
+
+
 @pytest.mark.parametrize("hook", ["matrix", "parent", "factory", "ctm", "number", "same-function-code"])
 def test_closed_rectangle_defers_before_observable_hook(paint, hook, monkeypatch):
     nx, kernel = paint
