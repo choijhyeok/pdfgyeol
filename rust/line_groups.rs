@@ -357,6 +357,34 @@ impl LinePage {
         Some(group_indices(&selected, self.tolerance))
     }
 
+    fn fragment_groups<'py>(
+        &self,
+        subset: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        let Some(selected) = self.select(subset) else {
+            return Ok(None);
+        };
+        let groups = group_indices(&selected, self.tolerance);
+        let list = subset.cast_exact::<PyList>().ok();
+        let tuple = subset.cast_exact::<PyTuple>().ok();
+        let py = subset.py();
+        let result = PyList::empty(py);
+        for group in groups {
+            let fragments = PyList::empty(py);
+            for index in group {
+                let fragment = match list {
+                    Some(items) => items.get_item(index)?,
+                    None => tuple
+                        .expect("selection accepts exact lists and tuples")
+                        .get_item(index)?,
+                };
+                fragments.append(fragment)?;
+            }
+            result.append(fragments)?;
+        }
+        Ok(Some(result))
+    }
+
     fn owners(&self, grids: &Bound<'_, PyList>, bbox_type: &Bound<'_, PyType>) -> Option<Owners> {
         self.owner_plan::<false>(grids, bbox_type)
             .map(|(owners, _)| owners)
