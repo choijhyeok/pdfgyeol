@@ -98,6 +98,12 @@ class VectorEvidence:
     dash: tuple[tuple[float, ...], float] | None
 
 
+_SOURCE_RECT_FACTORIES = tuple(
+    (cls, cls.__dict__["__init__"], tuple((name, cls.__dict__[name]) for name in cls.__slots__))
+    for cls in (BBox, PathSegment, VectorEvidence, PatternColor)
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ImageEvidence:
     """Placement and raster metadata only; no embedded image data."""

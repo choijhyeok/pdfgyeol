@@ -10,6 +10,7 @@ mod gutter;
 mod layout_function;
 mod line_groups;
 mod lines;
+mod rects;
 mod text;
 mod vector;
 
@@ -558,5 +559,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_batch_glyph_assembler", module.getattr("assemble_glyphs")?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_page_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(lines::assemble_lines, module)?)?;
+    module.add_function(wrap_pyfunction!(rects::assemble_rects, module)?)?;
     module.add_function(wrap_pyfunction!(vector::straight_line, module)?)
 }

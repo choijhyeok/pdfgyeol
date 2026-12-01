@@ -5,6 +5,12 @@ from pdfminer.layout import LTChar, LTItem, LTLine
 from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
+def assemble_rects(
+    rows: Iterator[dict[str, Any]], page_id: str, number: int, origin: tuple[float, float],
+    output: list[VectorEvidence], namespaces: tuple[dict[str, Any], dict[str, Any]],
+    bindings: tuple[tuple[str, Any], ...],
+) -> tuple[int, dict[str, Any]] | None: ...
+
 class LinePage:
     def groups(self, subset: list[TextFragment] | tuple[TextFragment, ...]) -> list[list[int]] | None: ...
     def label_groups(self, label: BBox, bbox_type: type[BBox]) -> list[list[int]] | None: ...

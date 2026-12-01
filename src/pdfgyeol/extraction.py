@@ -1,8 +1,9 @@
 """Lossless-to-pdfplumber character extraction, without layout inference or OCR."""
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from hashlib import sha256
 from importlib.metadata import version
+from itertools import chain
 from pathlib import Path
 from typing import Any, cast
 from unicodedata import normalize
@@ -17,12 +18,13 @@ from pdfplumber.page import Page as PDFPage
 from .models import (
     BBox, Color, Document, ImageEvidence, Page, PageKind, PathSegment, PatternColor,
     TextFragment, TextStyle, VectorEvidence, VectorKind,
-    _SOURCE_GLYPH_FACTORIES,
+    _SOURCE_GLYPH_FACTORIES, _SOURCE_RECT_FACTORIES,
 )
 
 _GLYPH_BATCH = 1024
 _LINE_BATCH = 1024
 _USE_NATIVE_PAGE_PRODUCTION = True
+_USE_NATIVE_RECT_ASSEMBLY = True
 _GLYPH_FIELDS = frozenset((
     "__class__", "fontname", "_text", "upright", "matrix", "size", "adv",
     "x0", "x1", "y0", "y1", "graphicstate",
@@ -307,6 +309,40 @@ def _points(points: Any, origin: tuple[float, float]) -> tuple[tuple[float, floa
     return tuple((float(px) - x, float(py) - y) for px, py in points)
 
 
+def _vector_path(obj: dict[str, Any], origin: tuple[float, float]) -> tuple[PathSegment, ...]:
+    return tuple(
+        PathSegment(segment[0], _points(segment[1:], origin))
+        for segment in obj.get("path", ())
+    )
+
+
+def _vector_dash(dash: Any) -> tuple[tuple[float, ...], float] | None:
+    return None if dash is None else (tuple(float(n) for n in dash[0]), float(dash[1]))
+
+
+_RECT_SCOPE = globals()
+_RECT_NAMESPACES = _RECT_SCOPE, _vector_path.__builtins__
+_RECT_BINDINGS = tuple((name, _RECT_SCOPE[name]) for name in (
+    "_bbox", "_points", "_vector_path", "_vector_dash", "_color",
+    "BBox", "PathSegment", "VectorEvidence", "PatternColor",
+))
+
+
+def _rect_factories_are_plain() -> bool:
+    for name, expected in _RECT_BINDINGS:
+        if _RECT_SCOPE.get(name) is not expected:
+            return False
+    for cls, initializer, slots in _SOURCE_RECT_FACTORIES:
+        namespace = cls.__dict__
+        if (_RECT_SCOPE.get(cls.__name__) is not cls
+                or namespace.get("__init__") is not initializer or "__new__" in namespace):
+            return False
+        for name, descriptor in slots:
+            if namespace.get(name) is not descriptor:
+                return False
+    return True
+
+
 def _layout_leaves(items: Sequence[LTItem]) -> Iterator[LTItem]:
     # The audited pdfplumber walk skips containers when LAParams are absent.
     for item in items:
@@ -351,7 +387,29 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
         ("curve", objects.get("curve", [])),
     )
     for kind, shapes in object_groups:
-        for index, obj in enumerate(shapes):
+        first = 0
+        remaining: Iterable[dict[str, Any]] = shapes
+        if (kind == "rect" and type(shapes) is list and shapes and _USE_NATIVE_RECT_ASSEMBLY
+                and type(source) is _NativePage and type(number) is int
+                and type(objects) is dict and type(vectors) is list
+                and type(origin[0]) in (int, float) and type(origin[1]) in (int, float)
+                and _rect_factories_are_plain()):
+            try:
+                from ._native import assemble_rects
+            except ImportError:
+                pass
+            else:
+                iterator = iter(shapes)
+                pending = assemble_rects(
+                    iterator, page_id, number, origin, vectors, _RECT_NAMESPACES, _RECT_BINDINGS,
+                )
+                if pending is None:
+                    continue
+                # The first declined object was already obtained from the iterator.
+                # Resume the same iterator without rebuilding completed rectangles.
+                first, rejected = pending
+                remaining = chain((rejected,), iterator)
+        for index, obj in enumerate(remaining, first):
             dash = obj.get("dash")
             vectors.append(VectorEvidence(
                 id=f"{page_id}:{kind}{index:08d}", page_id=page_id,
