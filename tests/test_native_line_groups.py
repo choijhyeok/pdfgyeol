@@ -198,22 +198,25 @@ def test_project_line_groups_releases_watched_native_method_before_indexing(monk
     assert events == ["resolve", "release"]
 
 
-@pytest.mark.parametrize("mode", ["profile", "global", "local"])
+@pytest.mark.parametrize("mode", ["profile", "global", "local", "disabled", "lookup"])
 @pytest.mark.parametrize("raises", [False, True])
-def test_project_line_groups_preserves_observed_groups_call(mode, raises):
+def test_project_line_groups_preserves_observed_groups_call(monkeypatch, mode, raises):
     item = text("a", 0, 1, 1, 2, 4)
     prepared = prepare((item,))
     owner = _native_layout._Groups(prepared, (item,), 2)
     config = LayoutConfig()
     target = _native_layout._Groups._project.__code__
+    descriptor = native.LinePage.groups
+    items = [item]
     calls = []
+    lookups = []
     stop = LookupError("observed groups")
     monitoring = getattr(sys, "monitoring", None)
     if mode != "profile" and monitoring is None:
         pytest.skip("CPython monitoring requires Python 3.12")
 
-    def observe(function):
-        calls.append(function)
+    def observe(function, first=None):
+        calls.append((function, first))
         if raises:
             raise stop
 
@@ -223,7 +226,7 @@ def test_project_line_groups_preserves_observed_groups_call(mode, raises):
 
     def monitor(code, offset, function, first):
         if code is target:
-            observe(function)
+            observe(function, first)
 
     if mode == "profile":
         sys.setprofile(profile)
@@ -233,12 +236,22 @@ def test_project_line_groups_preserves_observed_groups_call(mode, raises):
         monitoring.register_callback(tool, event, monitor)
         if mode == "global":
             monitoring.set_events(tool, event)
+        elif mode == "lookup":
+            class InstallOnLookup:
+                def __get__(self, receiver, cls):
+                    lookups.append(receiver)
+                    monitoring.set_local_events(tool, target, event)
+                    return descriptor.__get__(receiver, cls)
+
+            monkeypatch.setattr(native.LinePage, "groups", InstallOnLookup())
         else:
+            if mode == "disabled":
+                monkeypatch.setattr(_native_layout, "_project_line_groups", None)
             monitoring.set_local_events(tool, target, event)
     caught = None
     groups = None
     try:
-        groups = owner._project([item], config, layout._line_groups)
+        groups = owner._project(items, config, layout._line_groups)
     except LookupError as error:
         caught = error
     finally:
@@ -253,10 +266,14 @@ def test_project_line_groups_preserves_observed_groups_call(mode, raises):
             monitoring.free_tool_id(tool)
     assert caught is (stop if raises else None)
     assert len(calls) == 1
-    recorded = calls[0]
-    assert recorded is native.LinePage.groups or (
-        recorded.__self__ is prepared and recorded.__name__ == "groups"
-    )
+    recorded, first = calls[0]
+    if mode in ("profile", "lookup"):
+        assert recorded.__self__ is prepared and recorded.__name__ == "groups"
+        if mode == "lookup":
+            assert len(lookups) == 1 and lookups[0] is prepared
+            assert first is items
+    else:
+        assert recorded is descriptor and first is prepared
     assert groups == (None if raises else [[item]])
 
 

@@ -285,22 +285,26 @@ class _Groups:
 
     def _project(self, items: list[TextFragment] | tuple[TextFragment, ...],
                  config: LayoutConfig, stock: layout._GroupLines) -> list[list[TextFragment]]:
-        groups = self.prepared.groups
-        try:
-            project = _project_line_groups
-            weakref_count = _group_weakref_count
-            # A watched bound callable must be released before any indexing.
-            projected = (project(groups, items, self)
-                         if project is not None and _group_unobserved
-                         and weakref_count is not None and not weakref_count(groups) else False)
-            if projected is False:
-                indices = groups(items)
-        finally:
-            # The old call expression released a temporary callable before
-            # projecting its indices or invoking the stock fallback.
-            del groups
-        if projected is not False:
-            return stock(items, config) if projected is None else projected
+        if _project_line_groups is not None and _group_weakref_count is not None and _group_unobserved:
+            groups = self.prepared.groups
+            try:
+                # Lookup can activate observation or leave a weakly watched
+                # callable. Keep that binding for the original call.
+                project = _project_line_groups
+                weakref_count = _group_weakref_count
+                projected = (project(groups, items, self)
+                             if project is not None and weakref_count is not None
+                             and _group_unobserved and not weakref_count(groups) else False)
+                if projected is False:
+                    indices = groups(items)
+            finally:
+                # Release temporary callables before indexing or fallback.
+                del groups
+            if projected is not False:
+                return stock(items, config) if projected is None else projected
+        else:
+            # Preserve the method descriptor and receiver in the CALL event.
+            indices = self.prepared.groups(items)
         if indices is None:
             return stock(items, config)
         return [[items[index] for index in group] for group in indices]
