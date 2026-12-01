@@ -131,3 +131,23 @@ def test_native_rect_reads_late_fields_and_propagates_the_original_error(native,
     assert caught.value is stop
     assert len(changes) == 2 and len(outputs) == 1
     assert [v.line_width for v in outputs[0] if v.kind == "rect"] == [7.5]
+
+
+def test_changed_vector_factory_keeps_python_keyword_calls(native, mixed_rects, monkeypatch):
+    original = extraction.VectorEvidence
+    calls = []
+
+    def factory(**kwargs):
+        calls.append((kwargs["kind"], kwargs["source_index"]))
+        return original(**kwargs)
+
+    def unexpected(*args):
+        raise AssertionError("a user factory must use the original rect loop")
+
+    monkeypatch.setattr(extraction, "VectorEvidence", factory)
+    monkeypatch.setattr(native, "assemble_rects", unexpected)
+    page = extract_pdf(mixed_rects).pages[0]
+    assert [entry for entry in calls if entry[0] == "rect"] == [
+        ("rect", 0), ("rect", 1), ("rect", 2),
+    ]
+    assert len(page.images) == 1

@@ -74,7 +74,7 @@ fn lookup<'py>(
 
 type Binding<'py> = (Bound<'py, PyString>, Bound<'py, PyAny>);
 type Namespaces<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
-type PendingRect<'py> = Option<(usize, Bound<'py, PyAny>)>;
+type PendingRect<'py> = Option<Bound<'py, PyTuple>>;
 
 /// Consume the existing rect iterator. Return the first declined object with
 /// its original index and leave the iterator immediately after that object.
@@ -94,20 +94,23 @@ pub(crate) fn assemble_rects<'py>(
     let empty = PyTuple::empty(py);
     let (scope, builtins) = &namespaces;
     let get_name = |name: &Bound<'py, PyString>| lookup(scope, builtins, name);
-    for (index, item) in rows.into_iter().enumerate() {
-        let item = item?;
+    for entry in rows {
+        // Python supplies its original enumerate iterator and uses that same
+        // iterator when the fast path declines at a rectangle boundary.
+        let entry = entry?.cast_into::<PyTuple>()?;
+        let item = entry.get_item(1)?;
         let Ok(row) = item.cast_exact::<PyDict>() else {
-            return Ok(Some((index, item)));
+            return Ok(Some(entry));
         };
         if !plain_row(row) {
-            return Ok(Some((index, item)));
+            return Ok(Some(entry));
         }
         for (name, expected) in &bindings {
             if !scope
                 .get_item(name)?
                 .is_some_and(|value| value.is(expected))
             {
-                return Ok(Some((index, item)));
+                return Ok(Some(entry));
             }
         }
 
@@ -119,7 +122,9 @@ pub(crate) fn assemble_rects<'py>(
             .unwrap_or_else(|| py.None().into_bound(py));
         let factory = get_name(intern!(py, "VectorEvidence"))?;
         let kwargs = PyDict::new(py);
-        kwargs.set_item(intern!(py, "id"), format!("{prefix}:rect{index:08}"))?;
+        let index = entry.get_item(0)?;
+        let offset: usize = index.extract()?;
+        kwargs.set_item(intern!(py, "id"), format!("{prefix}:rect{offset:08}"))?;
         kwargs.set_item(intern!(py, "page_id"), page_id)?;
         kwargs.set_item(intern!(py, "page_number"), number)?;
         kwargs.set_item(intern!(py, "source_index"), index)?;

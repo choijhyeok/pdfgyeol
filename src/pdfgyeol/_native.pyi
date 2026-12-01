@@ -6,7 +6,7 @@ from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
 
 def assemble_rects(
-    rows: Iterator[dict[str, Any]], page_id: str, number: int, origin: tuple[float, float],
+    rows: Iterator[tuple[int, dict[str, Any]]], page_id: str, number: int, origin: tuple[float, float],
     output: list[VectorEvidence], namespaces: tuple[dict[str, Any], dict[str, Any]],
     bindings: tuple[tuple[str, Any], ...],
 ) -> tuple[int, dict[str, Any]] | None: ...

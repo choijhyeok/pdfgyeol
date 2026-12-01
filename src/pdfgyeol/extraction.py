@@ -1,6 +1,6 @@
 """Lossless-to-pdfplumber character extraction, without layout inference or OCR."""
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from hashlib import sha256
 from importlib.metadata import version
 from itertools import chain
@@ -387,9 +387,9 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
         ("curve", objects.get("curve", [])),
     )
     for kind, shapes in object_groups:
-        first = 0
-        remaining: Iterable[dict[str, Any]] = shapes
-        if (kind == "rect" and type(shapes) is list and shapes and _USE_NATIVE_RECT_ASSEMBLY
+        numbered: Iterator[tuple[int, dict[str, Any]]] = enumerate(shapes)
+        if (kind == "rect" and type(shapes) is list and shapes and type(numbered) is enumerate
+                and _USE_NATIVE_RECT_ASSEMBLY
                 and type(source) is _NativePage and type(number) is int
                 and type(objects) is dict and type(vectors) is list
                 and type(origin[0]) in (int, float) and type(origin[1]) in (int, float)
@@ -399,17 +399,15 @@ def _extract_page(source: PDFPage, document_id: str) -> Page:
             except ImportError:
                 pass
             else:
-                iterator = iter(shapes)
                 pending = assemble_rects(
-                    iterator, page_id, number, origin, vectors, _RECT_NAMESPACES, _RECT_BINDINGS,
+                    numbered, page_id, number, origin, vectors, _RECT_NAMESPACES, _RECT_BINDINGS,
                 )
                 if pending is None:
                     continue
                 # The first declined object was already obtained from the iterator.
                 # Resume the same iterator without rebuilding completed rectangles.
-                first, rejected = pending
-                remaining = chain((rejected,), iterator)
-        for index, obj in enumerate(remaining, first):
+                numbered = chain((pending,), numbered)
+        for index, obj in numbered:
             dash = obj.get("dash")
             vectors.append(VectorEvidence(
                 id=f"{page_id}:{kind}{index:08d}", page_id=page_id,
