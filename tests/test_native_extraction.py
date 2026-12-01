@@ -143,7 +143,15 @@ def test_content_cursor_keeps_operands_and_original_lexer_errors() -> None:
     assert cursor is not batches and iter(cursor) is cursor
     scanned = [("literal", "A"), ("literal", "B"), ("keyword", b"null"), ("literal", "C")]
     assert events == scanned
-    assert next(cursor)[1] == "Show"
+    assert len(batches) == 3
+    assert next(cursor)[0] is batches[0][0]
+    assert batches[-3][0] is batches[0][0]
+    assert batches[-1][1] is None
+    for missing in (3, -4, 2**100, -(2**100)):
+        with pytest.raises(IndexError):
+            batches[missing]
+    with pytest.raises(TypeError):
+        batches[:]
     assert [name for _, name in batches] == ["Show", "Show", None]
     assert [name for _, name in cursor] == ["Show", None]
     assert list(cursor) == []
@@ -392,6 +400,7 @@ def test_observed_lexer_uses_original_call_after_exact_plan_declines(
     calls = []
     registered = False
     previous_profile = sys.getprofile()
+    profile_getter, trace_getter = sys.getprofile, sys.gettrace
 
     def observed(frame, first):
         assert frame.f_code is code
@@ -400,6 +409,8 @@ def test_observed_lexer_uses_original_call_after_exact_plan_declines(
         raise error
 
     def profile(frame, event, target):
+        if event == "c_call" and target in (profile_getter, trace_getter):
+            pytest.fail("the profiler must not see a gate query")
         if frame.f_code is code and event == "c_call" and target is native.parse_content:
             observed(frame, frame.f_locals["data"])
 
@@ -440,6 +451,27 @@ def test_observed_lexer_uses_original_call_after_exact_plan_declines(
             monitoring.set_local_events(tool, code, 0)
             monitoring.register_callback(tool, monitoring.events.CALL, None)
             monitoring.free_tool_id(tool)
+
+
+@pytest.mark.parametrize("query", ["getprofile", "gettrace", "get_tool"])
+def test_cursor_defers_replaced_observer_query(monkeypatch: pytest.MonkeyPatch, query: str) -> None:
+    pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+
+    owner = getattr(sys, "monitoring", None) if query == "get_tool" else sys
+    if owner is None:
+        pytest.skip("monitoring requires CPython 3.12")
+
+    def unexpected(*args):
+        raise AssertionError("a replaced query or native cursor must not be called")
+
+    interpreter = _interpreter(ne.NativeInterpreter)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, query, unexpected)
+        patch.setattr(ne, "_prepare_content", unexpected)
+        interpreter.execute([_stream(b".5 scn 2 w")])
+    assert interpreter.graphicstate.linewidth == 2
+    assert interpreter.graphicstate.ncolor == 0.5
 
 
 def test_cursor_does_not_replace_custom_lexer(monkeypatch: pytest.MonkeyPatch) -> None:
