@@ -498,18 +498,17 @@ struct ContentCommand {
 
 #[derive(Default)]
 #[pyclass(module = "pdfgyeol._native")]
-struct ContentCursor {
+struct ContentBatches {
     commands: Vec<ContentCommand>,
-    position: usize,
 }
 
-impl Drop for ContentCursor {
+impl Drop for ContentBatches {
     fn drop(&mut self) {
         self.clear_commands();
     }
 }
 
-impl ContentCursor {
+impl ContentBatches {
     fn clear_commands(&mut self) {
         // The previous eager Python list releases its records in reverse order.
         while self.commands.pop().is_some() {}
@@ -517,20 +516,12 @@ impl ContentCursor {
 }
 
 #[pymethods]
-impl ContentCursor {
-    fn __iter__(cursor: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        cursor
-    }
-
-    fn __next__(&mut self, py: Python<'_>) -> Option<(Py<PyList>, Option<Py<PyString>>)> {
-        let command = self.commands.get(self.position)?;
-        self.position += 1;
-        // Keep consumed operands alive as long as the execute frame has the
-        // cursor, including when that frame is retained by an exception.
-        Some((
-            command.operands.clone_ref(py),
-            command.name.as_ref().map(|name| name.clone_ref(py)),
-        ))
+impl ContentBatches {
+    fn __iter__(batches: PyRef<'_, Self>) -> ContentCursor {
+        ContentCursor {
+            batches: Some(batches.into()),
+            position: 0,
+        }
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -546,6 +537,49 @@ impl ContentCursor {
     }
 }
 
+#[pyclass(module = "pdfgyeol._native")]
+struct ContentCursor {
+    batches: Option<Py<ContentBatches>>,
+    position: usize,
+}
+
+#[pymethods]
+impl ContentCursor {
+    fn __iter__(cursor: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        cursor
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> Option<(Py<PyList>, Option<Py<PyString>>)> {
+        let next = self
+            .batches
+            .as_ref()?
+            .borrow(py)
+            .commands
+            .get(self.position)
+            .map(|command| {
+                (
+                    command.operands.clone_ref(py),
+                    command.name.as_ref().map(|name| name.clone_ref(py)),
+                )
+            });
+        if next.is_some() {
+            self.position += 1;
+        } else {
+            // An exhausted iterator releases its storage just like list_iterator.
+            self.batches = None;
+        }
+        next
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.batches)
+    }
+
+    fn __clear__(&mut self) {
+        self.batches = None;
+    }
+}
+
 /// Fully lex a stream before its Python interpreter executes any command.
 #[pyfunction]
 fn prepare_content(
@@ -553,21 +587,21 @@ fn prepare_content(
     data: &[u8],
     literal: &Bound<'_, PyAny>,
     keyword: &Bound<'_, PyAny>,
-) -> PyResult<Option<ContentCursor>> {
+) -> PyResult<Option<ContentBatches>> {
     if data.len() > MAX_STREAM_BYTES {
         return Ok(None);
     }
     match ContentParser::new(py, data, literal, keyword).parse(
-        ContentCursor::default(),
-        |cursor, operands, name| {
-            cursor.commands.push(ContentCommand {
+        ContentBatches::default(),
+        |batches, operands, name| {
+            batches.commands.push(ContentCommand {
                 name: name.cloned().map(Bound::unbind),
                 operands: operands.unbind(),
             });
             Ok(())
         },
     ) {
-        Ok(cursor) => Ok(Some(cursor)),
+        Ok(batches) => Ok(Some(batches)),
         Err(ParseError::Unsupported) => Ok(None),
         Err(ParseError::Python(error)) => Err(error),
     }
@@ -644,6 +678,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<line_groups::LinePage>()?;
     module.add_function(wrap_pyfunction!(line_groups::prepare_line_page, module)?)?;
     module.add_class::<ContentDispatch>()?;
+    module.add_class::<ContentBatches>()?;
     module.add_class::<ContentCursor>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add("_content_list_parser", module.getattr("parse_content")?)?;

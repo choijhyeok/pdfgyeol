@@ -137,14 +137,20 @@ def test_content_cursor_keeps_operands_and_original_lexer_errors() -> None:
         return KWD(name)
 
     content = b"/A Show [/B null] Show /C"
-    cursor = native.prepare_content(content, literal, keyword)
-    assert cursor is not None and iter(cursor) is cursor
+    batches = native.prepare_content(content, literal, keyword)
+    assert batches is not None
+    cursor = iter(batches)
+    assert cursor is not batches and iter(cursor) is cursor
     scanned = [("literal", "A"), ("literal", "B"), ("keyword", b"null"), ("literal", "C")]
     assert events == scanned
-    assert [name for _, name in cursor] == ["Show", "Show", None]
+    assert next(cursor)[1] == "Show"
+    assert [name for _, name in batches] == ["Show", "Show", None]
+    assert [name for _, name in cursor] == ["Show", None]
     assert list(cursor) == []
+    assert events == scanned
     assert all(ref() is not None for ref in operands)
-    del cursor
+    del batches
+    # Keeping an exhausted cursor alive does not prolong the operands' life.
     assert events[len(scanned):] == [("release", key) for key in ("C", "B", "A")]
 
     for lexer in (native.parse_content, native.prepare_content):
@@ -164,8 +170,10 @@ def test_content_cursor_operand_cycles_are_collectible() -> None:
 
     item = Operand()
     ref = weakref.ref(item)
-    item.cursor = native.prepare_content(b"/Name Unknown", lambda _: item, KWD)
-    assert item.cursor is not None
+    batches = native.prepare_content(b"/Name Unknown", lambda _: item, KWD)
+    assert batches is not None
+    item.cursor = iter(batches)
+    del batches
     del item
     gc.collect()
     assert ref() is None
@@ -342,6 +350,8 @@ def test_cursor_reads_live_stack_and_handlers_and_never_retries(monkeypatch: pyt
     error = LookupError("handler")
 
     def first(current, amount):
+        ops = sys._getframe(1).f_locals["ops"]
+        assert [name for _, name in ops] == ["Short", "First", "Next", "After"]
         calls.append(("first", amount))
         current.argstack = replaced
         ne._OPERATORS["Next"] = (next_handler, 2)
@@ -362,6 +372,74 @@ def test_cursor_reads_live_stack_and_handlers_and_never_retries(monkeypatch: pyt
     assert calls == [("first", 4), ("next", 7, 2)]
     assert replaced == [7, 2] and interpreter.argstack == []
     assert interpreter.stream_ids == {1}
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("mode", ["profile", "monitor"])
+def test_observed_lexer_uses_original_call_after_exact_plan_declines(
+    monkeypatch: pytest.MonkeyPatch, mode: str, late: bool,
+) -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+
+    tool = 3
+    monitoring = getattr(sys, "monitoring", None)
+    if mode == "monitor" and monitoring is None:
+        pytest.skip("local CALL monitoring requires CPython 3.12")
+    code = ne.NativeInterpreter.execute.__code__
+    error = LookupError("original lexer")
+    content = b".5 scn 2 w"
+    calls = []
+    registered = False
+    previous_profile = sys.getprofile()
+
+    def observed(frame, first):
+        assert frame.f_code is code
+        assert first is content
+        calls.append("parse_content")
+        raise error
+
+    def profile(frame, event, target):
+        if frame.f_code is code and event == "c_call" and target is native.parse_content:
+            observed(frame, frame.f_locals["data"])
+
+    def monitor(current, offset, target, first):
+        if target is native.parse_content:
+            observed(sys._getframe(1), first)
+
+    def enable():
+        nonlocal registered
+        if mode == "profile":
+            sys.setprofile(profile)
+        else:
+            monitoring.use_tool_id(tool, "lexer test")
+            registered = True
+            monitoring.register_callback(tool, monitoring.events.CALL, monitor)
+            monitoring.set_local_events(tool, code, monitoring.events.CALL)
+
+    def decline(*args):
+        assert native.prepare_dispatch(*args) is None
+        calls.append("decline")
+        if late:
+            enable()
+        return None
+
+    monkeypatch.setattr(ne, "_prepare_dispatch", decline)
+    interpreter = _interpreter(ne.NativeInterpreter)
+    try:
+        if not late:
+            enable()
+        with pytest.raises(LookupError) as caught:
+            interpreter.execute([_stream(content)])
+        assert caught.value is error
+        assert calls == ["decline", "parse_content"] and interpreter.stream_ids == set()
+    finally:
+        if mode == "profile":
+            sys.setprofile(previous_profile)
+        elif registered:
+            monitoring.set_local_events(tool, code, 0)
+            monitoring.register_callback(tool, monitoring.events.CALL, None)
+            monitoring.free_tool_id(tool)
 
 
 def test_cursor_does_not_replace_custom_lexer(monkeypatch: pytest.MonkeyPatch) -> None:

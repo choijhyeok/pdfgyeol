@@ -1,7 +1,9 @@
 """Optional Rust extraction for the audited pdfminer interpreter."""
 
 import logging
+import sys
 from collections.abc import Sequence
+from sys import getprofile as _getprofile, gettrace as _gettrace
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from pdfminer import settings
@@ -19,7 +21,13 @@ from pdfminer.utils import Matrix, PathSegment, Point, Rect
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
 if TYPE_CHECKING:
-    from ._native import ContentCursor, ContentDispatch
+    from ._native import ContentBatches, ContentDispatch
+
+_get_tool: Callable[[int], str | None] | None
+try:
+    _get_tool = sys.monitoring.get_tool
+except AttributeError:
+    _get_tool = None
 
 _parse_content: Callable[
     [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any]],
@@ -35,7 +43,7 @@ else:
 _stock_parse_content = None
 _prepare_content: Callable[
     [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any]],
-    "ContentCursor | None",
+    "ContentBatches | None",
 ] | None
 try:
     from ._native import _content_list_parser, prepare_content
@@ -44,6 +52,18 @@ except ImportError:
 else:
     _stock_parse_content = _content_list_parser
     _prepare_content = prepare_content
+
+
+def _lexer_observed() -> bool:
+    if _getprofile() is not None or _gettrace() is not None:
+        return True
+    if _get_tool is not None:
+        # A registered tool can enable events on this frame during rendering.
+        for tool in (0, 1, 2, 3, 4, 5):
+            if _get_tool(tool) is not None:
+                return True
+    return False
+
 
 _Operator = tuple[Callable[..., None], int]
 _prepare_dispatch: Callable[
@@ -140,8 +160,9 @@ class NativeInterpreter(PDFPageInterpreter):
                 return
 
         # A declined plan has not invoked any handlers or changed stream IDs.
-        ops: ContentCursor | list[tuple[list[Any], str | None]] | None
-        if _prepare_content is not None and _parse_content is _stock_parse_content:
+        ops: ContentBatches | list[tuple[list[Any], str | None]] | None
+        if (_prepare_content is not None and _parse_content is _stock_parse_content
+                and not _lexer_observed()):
             ops = _prepare_content(data, LIT, KWD)
         else:
             ops = _parse_content(data, LIT, KWD)
