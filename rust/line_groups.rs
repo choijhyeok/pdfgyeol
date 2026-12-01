@@ -3,9 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyCFunction, PyFloat, PyInt, PyList, PyTuple, PyType};
+use pyo3::{ffi, intern};
 
 const MAX_FRAGMENTS: usize = 262_144;
 const MAX_NEIGHBORS: usize = 1024;
@@ -418,6 +418,38 @@ impl LinePage {
             done.saturating_sub(selected_at),
         )))
     }
+}
+
+/// Project the already-resolved stock method. False leaves the original
+/// callable to Python, while None is the stock kernel's ordinary decline.
+#[pyfunction]
+pub(crate) fn project_line_groups(
+    method: &Bound<'_, PyAny>,
+    subset: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let py = method.py();
+    let unrecognized = || PyBool::new(py, false).to_owned().into_any().unbind();
+    let Ok(method) = method.cast_exact::<PyCFunction>() else {
+        return Ok(unrecognized());
+    };
+    // Compare to PyO3's compiled groups trampoline, not a mutable class
+    // attribute or the Python name. Neither C API call invokes the method.
+    let stock = LinePage::__pymethod_groups__ as *const ();
+    let entry = unsafe { ffi::PyCFunction_GetFunction(method.as_ptr()) };
+    if entry.map(|function| function as *const ()) != Some(stock) {
+        return Ok(unrecognized());
+    }
+    // A bound C function keeps its receiver alive for this call.
+    let receiver =
+        unsafe { Bound::from_borrowed_ptr_or_opt(py, ffi::PyCFunction_GetSelf(method.as_ptr())) };
+    let Some(receiver) = receiver.and_then(|value| value.cast_into_exact::<LinePage>().ok()) else {
+        return Ok(unrecognized());
+    };
+    let page = receiver.try_borrow()?;
+    Ok(match page.fragment_groups(subset)? {
+        Some(groups) => groups.into_any().unbind(),
+        None => py.None(),
+    })
 }
 
 fn compare(left: f64, right: f64) -> Ordering {

@@ -549,6 +549,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(gutter::gutter_cut, module)?)?;
     module.add_class::<line_groups::LinePage>()?;
     module.add_function(wrap_pyfunction!(line_groups::prepare_line_page, module)?)?;
+    module.add_function(wrap_pyfunction!(line_groups::project_line_groups, module)?)?;
     module.add_class::<ContentDispatch>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;

@@ -35,6 +35,13 @@ except ImportError:
 else:
     _gutter_cut = gutter_cut
 
+try:
+    from ._native import project_line_groups
+except ImportError:
+    _project_line_groups = None
+else:
+    _project_line_groups = project_line_groups
+
 _select_cells = True
 _assign_cells = True
 _use_gutter = True
@@ -266,7 +273,13 @@ class _Groups:
 
     def _project(self, items: list[TextFragment] | tuple[TextFragment, ...],
                  config: LayoutConfig, stock: layout._GroupLines) -> list[list[TextFragment]]:
-        indices = self.prepared.groups(items)
+        groups = self.prepared.groups
+        project = _project_line_groups
+        if project is not None:
+            projected = project(groups, items)
+            if projected is not False:
+                return stock(items, config) if projected is None else projected
+        indices = groups(items)
         if indices is None:
             return stock(items, config)
         return [[items[index] for index in group] for group in indices]

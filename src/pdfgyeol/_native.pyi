@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterator
 from types import CodeType, FunctionType
-from typing import Any
+from typing import Any, Literal
 from pdfminer.layout import LTChar, LTItem, LTLine
 from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
@@ -26,6 +26,9 @@ def prepare_line_page(
     fragments: tuple[TextFragment, ...], tolerance: float,
     types: tuple[type[TextFragment], type[BBox], type[TextStyle]],
 ) -> LinePage | None: ...
+
+def project_line_groups(method: object, subset: list[TextFragment] | tuple[TextFragment, ...],
+                        ) -> list[list[TextFragment]] | Literal[False] | None: ...
 
 def gutter_cut(items: list[_Item], minimum: int, item_type: type[_Item],
                bbox_type: type[BBox]) -> tuple[float | None] | None: ...
