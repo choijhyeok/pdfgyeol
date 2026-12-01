@@ -294,7 +294,8 @@ def test_dispatch_materializes_numeric_operands_at_python_handler() -> None:
     assert len(actual.calls) == 3
 
 
-def test_exact_short_calls_preserve_live_functions_and_operand_lifetimes() -> None:
+@pytest.mark.parametrize("stream_size", [128, 129])
+def test_exact_short_calls_preserve_live_functions_and_operand_lifetimes(stream_size: int) -> None:
     native = pytest.importorskip("pdfgyeol._native")
 
     def run(use_tuples):
@@ -336,11 +337,11 @@ def test_exact_short_calls_preserve_live_functions_and_operand_lifetimes() -> No
 
         operators = {"First": (first, 2), "Fail": (fail, 1), "Never": (never, 1)}
         plan = native.prepare_dispatch(
-            b"/a /b First /c Fail /d Never", literal, KWD, interpreter, operators,
+            b"/a /b First /c Fail /d Never".ljust(stream_size), literal, KWD, interpreter, operators,
         )
         assert plan is not None
         supported = sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] <= (3, 14)
-        assert plan._uses_short_calls is supported
+        assert plan._uses_short_calls is (supported and stream_size > 128)
         runner = plan._run_with_tuples if use_tuples else plan.run
         try:
             runner()
@@ -368,7 +369,7 @@ def test_exact_dispatch_keeps_tuples_for_nonfunction_callables() -> None:
             assert self_arg is receiver
             calls.append(value)
 
-    plan = native.prepare_dispatch(b"7 Custom", LIT, KWD, receiver, {"Custom": (Callable(), 1)})
+    plan = native.prepare_dispatch(b"7 Custom".ljust(129), LIT, KWD, receiver, {"Custom": (Callable(), 1)})
     assert plan is not None and not plan._uses_short_calls
     plan.run()
     assert calls == [7]
@@ -377,7 +378,7 @@ def test_exact_dispatch_keeps_tuples_for_nonfunction_callables() -> None:
         assert self_arg is receiver
         calls.append((a, b, c, d, e))
 
-    plan = native.prepare_dispatch(b"1 2 3 4 5 Long", LIT, KWD, receiver, {"Long": (long, 5)})
+    plan = native.prepare_dispatch(b"1 2 3 4 5 Long".ljust(129), LIT, KWD, receiver, {"Long": (long, 5)})
     assert plan is not None and not plan._uses_short_calls
     plan.run()
     assert calls == [7, (1, 2, 3, 4, 5)]

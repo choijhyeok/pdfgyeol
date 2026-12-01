@@ -21,6 +21,8 @@ const MAX_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 250_000;
 const MAX_DEPTH: usize = 32;
 const PDFMINER_BUFFER_BYTES: usize = 4096;
+// A short stream has few calls over which to amortize Python type discovery.
+const MAX_TUPLE_ONLY_STREAM_BYTES: usize = 128;
 // CPython's variadic call uses five stack slots, including the receiver.
 const MAX_SHORT_CALL_OPERANDS: usize = 4;
 
@@ -437,7 +439,11 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         let mut instructions = Vec::new();
         let mut operands = Vec::new();
         let mut end = 0;
-        let function_type = short_call_function_type(self.py);
+        let function_type = if self.data.len() > MAX_TUPLE_ONLY_STREAM_BYTES {
+            short_call_function_type(self.py)
+        } else {
+            None
+        };
         let mut short_calls = function_type.is_some();
         let mut has_short_calls = false;
         loop {
@@ -465,13 +471,11 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                                 operators.get_item(name)?.ok_or(ParseError::Unsupported)?;
                             let (method, arity) =
                                 operator.extract::<(Bound<'py, PyAny>, usize)>()?;
-                            if (1..=MAX_SHORT_CALL_OPERANDS).contains(&arity) {
+                            if short_calls && (1..=MAX_SHORT_CALL_OPERANDS).contains(&arity) {
                                 has_short_calls = true;
-                                if short_calls {
-                                    short_calls = function_type
-                                        .as_ref()
-                                        .is_some_and(|ty| method.get_type().is(ty));
-                                }
+                                short_calls = function_type
+                                    .as_ref()
+                                    .is_some_and(|ty| method.get_type().is(ty));
                             }
                             entry.insert((method, arity))
                         }
