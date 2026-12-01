@@ -7,7 +7,7 @@ use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::PyIndexError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTuple, PyType};
 
 mod glyphs;
 mod gutter;
@@ -21,6 +21,8 @@ const MAX_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 250_000;
 const MAX_DEPTH: usize = 32;
 const PDFMINER_BUFFER_BYTES: usize = 4096;
+// CPython's variadic call uses five stack slots, including the receiver.
+const MAX_SHORT_CALL_OPERANDS: usize = 4;
 
 enum ParseError {
     Unsupported,
@@ -435,6 +437,9 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         let mut instructions = Vec::new();
         let mut operands = Vec::new();
         let mut end = 0;
+        let function_type = short_call_function_type(self.py);
+        let mut short_calls = function_type.is_some();
+        let mut has_short_calls = false;
         loop {
             self.skip_space();
             if self.pos == self.data.len() {
@@ -445,6 +450,7 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                     instructions,
                     operands,
                     interpreter: Some(interpreter.clone().unbind()),
+                    short_calls: short_calls && has_short_calls,
                 });
             }
             match self.token(0)? {
@@ -457,7 +463,17 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                             let name = str::from_utf8(word).expect("ASCII keyword");
                             let operator =
                                 operators.get_item(name)?.ok_or(ParseError::Unsupported)?;
-                            entry.insert(operator.extract::<(Bound<'py, PyAny>, usize)>()?)
+                            let (method, arity) =
+                                operator.extract::<(Bound<'py, PyAny>, usize)>()?;
+                            if (1..=MAX_SHORT_CALL_OPERANDS).contains(&arity) {
+                                has_short_calls = true;
+                                if short_calls {
+                                    short_calls = function_type
+                                        .as_ref()
+                                        .is_some_and(|ty| method.get_type().is(ty));
+                                }
+                            }
+                            entry.insert((method, arity))
                         }
                     };
                     if operands.len() - end != *arity {
@@ -498,6 +514,54 @@ fn sys_binding<'py>(py: Python<'py>, name: &CStr) -> Option<Bound<'py, PyAny>> {
     unsafe { Bound::from_borrowed_ptr_or_opt(py, ffi::PySys_GetObject(name.as_ptr())) }
 }
 
+fn supported_cpython_minor(py: Python<'_>) -> Option<u8> {
+    let version = py.version_info();
+    if version.major != 3 || !(11..=14).contains(&version.minor) {
+        return None;
+    }
+    let implementation = sys_binding(py, c"implementation")?;
+    let ty = implementation.get_type();
+    // Avoid invoking attribute hooks on a replaced implementation object.
+    if unsafe { ffi::PyType_GetFlags(ty.as_type_ptr()) } & ffi::Py_TPFLAGS_HEAPTYPE != 0
+        || ty.name().ok()?.to_str().ok()? != "SimpleNamespace"
+        || implementation
+            .getattr("name")
+            .ok()?
+            .cast_exact::<PyString>()
+            .ok()?
+            .to_str()
+            .ok()?
+            != "cpython"
+    {
+        return None;
+    }
+    Some(version.minor)
+}
+
+fn short_call_function_type(py: Python<'_>) -> Option<Bound<'_, PyType>> {
+    supported_cpython_minor(py)?;
+    let modules = sys_binding(py, c"modules")?
+        .cast_into_exact::<PyDict>()
+        .ok()?;
+    let types = modules
+        .get_item("types")
+        .ok()??
+        .cast_into_exact::<PyModule>()
+        .ok()?;
+    let ty = types
+        .dict()
+        .get_item("FunctionType")
+        .ok()??
+        .cast_into_exact::<PyType>()
+        .ok()?;
+    if unsafe { ffi::PyType_GetFlags(ty.as_type_ptr()) } & ffi::Py_TPFLAGS_HEAPTYPE != 0
+        || ty.name().ok()?.to_str().ok()? != "function"
+    {
+        return None;
+    }
+    Some(ty)
+}
+
 fn stock_sys_method<'py>(
     owner: &Bound<'py, PyModule>,
     name: &str,
@@ -525,28 +589,8 @@ struct ContentCursorAdmission {
 
 impl ContentCursorAdmission {
     fn supported(py: Python<'_>) -> Option<Self> {
-        let version = py.version_info();
-        if version.major != 3 || !(11..=14).contains(&version.minor) {
-            return None;
-        }
-        let implementation = sys_binding(py, c"implementation")?;
-        let ty = implementation.get_type();
-        // Avoid invoking attribute hooks on a replaced implementation object.
-        if unsafe { ffi::PyType_GetFlags(ty.as_type_ptr()) } & ffi::Py_TPFLAGS_HEAPTYPE != 0
-            || ty.name().ok()?.to_str().ok()? != "SimpleNamespace"
-            || implementation
-                .getattr("name")
-                .ok()?
-                .cast_exact::<PyString>()
-                .ok()?
-                .to_str()
-                .ok()?
-                != "cpython"
-        {
-            return None;
-        }
         Some(Self {
-            monitoring: version.minor >= 12,
+            monitoring: supported_cpython_minor(py)? >= 12,
         })
     }
 
@@ -743,15 +787,51 @@ struct ContentDispatch {
     // One buffer per validated stream. Only top-level numbers stay unboxed.
     operands: Vec<Argument>,
     interpreter: Option<Py<PyAny>>,
+    short_calls: bool,
 }
 
-#[pymethods]
-impl ContentDispatch {
-    fn __len__(&self) -> usize {
-        self.instructions.len()
-    }
+fn call_short<'py>(
+    method: &Bound<'py, PyAny>,
+    receiver: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+) -> PyResult<Bound<'py, PyAny>> {
+    let function = method.as_ptr();
+    let receiver = receiver.as_ptr();
+    let end = std::ptr::null_mut::<ffi::PyObject>();
+    // SAFETY: The plan admitted only exact Python functions and these four
+    // arities. All pointers are live for the call, and each C list ends in NULL.
+    let result = unsafe {
+        match args {
+            [a] => ffi::PyObject_CallFunctionObjArgs(function, receiver, a.as_ptr(), end),
+            [a, b] => {
+                ffi::PyObject_CallFunctionObjArgs(function, receiver, a.as_ptr(), b.as_ptr(), end)
+            }
+            [a, b, c] => ffi::PyObject_CallFunctionObjArgs(
+                function,
+                receiver,
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_ptr(),
+                end,
+            ),
+            [a, b, c, d] => ffi::PyObject_CallFunctionObjArgs(
+                function,
+                receiver,
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_ptr(),
+                d.as_ptr(),
+                end,
+            ),
+            _ => unreachable!("validated short-call operand count"),
+        }
+    };
+    // SAFETY: The C API returns a new reference or NULL with an exception set.
+    unsafe { Bound::from_owned_ptr_or_err(method.py(), result) }
+}
 
-    fn run(&mut self, py: Python<'_>) -> PyResult<()> {
+impl ContentDispatch {
+    fn run_calls(&mut self, py: Python<'_>, short_calls: bool) -> PyResult<()> {
         let Some(interpreter) = self.interpreter.take() else {
             return Ok(());
         };
@@ -760,9 +840,19 @@ impl ContentDispatch {
         let mut operands = self.operands.drain(..);
         let instructions = self.instructions.drain(..);
         let no_operands = PyTuple::new(py, [interpreter])?;
+        let mut scratch = Vec::new();
         for (method, arity) in instructions {
             if arity == 0 {
                 method.bind(py).call1(&no_operands)?;
+            } else if short_calls && arity <= MAX_SHORT_CALL_OPERANDS {
+                // Match the old tuple's ownership, including reverse release
+                // of the operands and release of self last, even on error.
+                let receiver = interpreter.clone();
+                scratch.extend(operands.by_ref().take(arity).map(|arg| arg.into_object(py)));
+                let result = call_short(method.bind(py), &receiver, &scratch);
+                while scratch.pop().is_some() {}
+                drop(receiver);
+                result?;
             } else {
                 let args = (0..arity + 1).map(|index| {
                     if index == 0 {
@@ -778,6 +868,26 @@ impl ContentDispatch {
             }
         }
         Ok(())
+    }
+}
+
+#[pymethods]
+impl ContentDispatch {
+    fn __len__(&self) -> usize {
+        self.instructions.len()
+    }
+
+    #[getter]
+    fn _uses_short_calls(&self) -> bool {
+        self.short_calls
+    }
+
+    fn run(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.run_calls(py, self.short_calls)
+    }
+
+    fn _run_with_tuples(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.run_calls(py, false)
     }
 }
 
