@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap};
 use std::str;
 
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
@@ -390,16 +391,23 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         }
     }
 
-    fn parse(mut self) -> ParseResult<Bound<'py, PyList>> {
-        let ops = PyList::empty(self.py);
+    fn parse<Output>(
+        mut self,
+        mut output: Output,
+        mut emit: impl FnMut(
+            &mut Output,
+            Bound<'py, PyList>,
+            Option<&Bound<'py, PyString>>,
+        ) -> PyResult<()>,
+    ) -> ParseResult<Output> {
         let mut args = PyList::empty(self.py);
         loop {
             self.skip_space();
             if self.pos == self.data.len() {
                 if !args.is_empty() {
-                    ops.append((args, self.py.None()))?;
+                    emit(&mut output, args, None)?;
                 }
-                return Ok(ops);
+                return Ok(output);
             }
             match self.token(0)? {
                 Token::Operand(value) => args.append(value)?,
@@ -408,7 +416,7 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                     let operator = self.operators.entry(word).or_insert_with(|| {
                         PyString::new(self.py, str::from_utf8(word).expect("ASCII keyword"))
                     });
-                    ops.append((args, &*operator))?;
+                    emit(&mut output, args, Some(operator))?;
                     args = PyList::empty(self.py);
                 }
             }
@@ -472,8 +480,94 @@ fn parse_content<'py>(
     if data.len() > MAX_STREAM_BYTES {
         return Ok(None);
     }
-    match ContentParser::new(py, data, literal, keyword).parse() {
+    match ContentParser::new(py, data, literal, keyword)
+        .parse(PyList::empty(py), |ops, args, name| {
+            ops.append((args, name))
+        }) {
         Ok(ops) => Ok(Some(ops)),
+        Err(ParseError::Unsupported) => Ok(None),
+        Err(ParseError::Python(error)) => Err(error),
+    }
+}
+
+struct ContentCommand {
+    // Drop each record's fields in the order used by a Python (args, name) tuple.
+    name: Option<Py<PyString>>,
+    operands: Py<PyList>,
+}
+
+#[derive(Default)]
+#[pyclass(module = "pdfgyeol._native")]
+struct ContentCursor {
+    commands: Vec<ContentCommand>,
+    position: usize,
+}
+
+impl Drop for ContentCursor {
+    fn drop(&mut self) {
+        self.clear_commands();
+    }
+}
+
+impl ContentCursor {
+    fn clear_commands(&mut self) {
+        // The previous eager Python list releases its records in reverse order.
+        while self.commands.pop().is_some() {}
+    }
+}
+
+#[pymethods]
+impl ContentCursor {
+    fn __iter__(cursor: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        cursor
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> Option<(Py<PyList>, Option<Py<PyString>>)> {
+        let command = self.commands.get(self.position)?;
+        self.position += 1;
+        // Keep consumed operands alive as long as the execute frame has the
+        // cursor, including when that frame is retained by an exception.
+        Some((
+            command.operands.clone_ref(py),
+            command.name.as_ref().map(|name| name.clone_ref(py)),
+        ))
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for command in &self.commands {
+            visit.call(&command.operands)?;
+            visit.call(&command.name)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.clear_commands();
+    }
+}
+
+/// Fully lex a stream before its Python interpreter executes any command.
+#[pyfunction]
+fn prepare_content(
+    py: Python<'_>,
+    data: &[u8],
+    literal: &Bound<'_, PyAny>,
+    keyword: &Bound<'_, PyAny>,
+) -> PyResult<Option<ContentCursor>> {
+    if data.len() > MAX_STREAM_BYTES {
+        return Ok(None);
+    }
+    match ContentParser::new(py, data, literal, keyword).parse(
+        ContentCursor::default(),
+        |cursor, operands, name| {
+            cursor.commands.push(ContentCommand {
+                name: name.cloned().map(Bound::unbind),
+                operands: operands.unbind(),
+            });
+            Ok(())
+        },
+    ) {
+        Ok(cursor) => Ok(Some(cursor)),
         Err(ParseError::Unsupported) => Ok(None),
         Err(ParseError::Python(error)) => Err(error),
     }
@@ -550,7 +644,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<line_groups::LinePage>()?;
     module.add_function(wrap_pyfunction!(line_groups::prepare_line_page, module)?)?;
     module.add_class::<ContentDispatch>()?;
+    module.add_class::<ContentCursor>()?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
+    module.add("_content_list_parser", module.getattr("parse_content")?)?;
+    module.add_function(wrap_pyfunction!(prepare_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;

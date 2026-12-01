@@ -1,8 +1,10 @@
 """Differential checks for optional native PDF extraction."""
 
+import gc
 import logging
 import subprocess
 import sys
+import weakref
 from dataclasses import asdict
 from importlib.metadata import version
 from json import dumps
@@ -109,6 +111,64 @@ def test_rust_content_operands_match_pdfminer() -> None:
     batches = native.parse_content(OPERAND_CONTENT, LIT, KWD)
     assert batches is not None
     assert _typed(batches) == _typed(_stock_batches(OPERAND_CONTENT))
+
+
+def test_content_cursor_keeps_operands_and_original_lexer_errors() -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+    events = []
+    operands = []
+    error = LookupError("keyword")
+
+    class Operand:
+        def __del__(self):
+            events.append(("release", self.name))
+
+    def literal(name):
+        item = Operand()
+        item.name = name
+        operands.append(weakref.ref(item))
+        events.append(("literal", name))
+        return item
+
+    def keyword(name):
+        events.append(("keyword", name))
+        if name == b"fail":
+            raise error
+        return KWD(name)
+
+    content = b"/A Show [/B null] Show /C"
+    cursor = native.prepare_content(content, literal, keyword)
+    assert cursor is not None and iter(cursor) is cursor
+    scanned = [("literal", "A"), ("literal", "B"), ("keyword", b"null"), ("literal", "C")]
+    assert events == scanned
+    assert [name for _, name in cursor] == ["Show", "Show", None]
+    assert list(cursor) == []
+    assert all(ref() is not None for ref in operands)
+    del cursor
+    assert events[len(scanned):] == [("release", key) for key in ("C", "B", "A")]
+
+    for lexer in (native.parse_content, native.prepare_content):
+        events.clear()
+        with pytest.raises(LookupError) as caught:
+            lexer(b"/A Show [/B fail]", literal, keyword)
+        assert caught.value is error
+        error.__traceback__ = None
+        assert events[:3] == [("literal", "A"), ("literal", "B"), ("keyword", b"fail")]
+
+
+def test_content_cursor_operand_cycles_are_collectible() -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+
+    class Operand:
+        pass
+
+    item = Operand()
+    ref = weakref.ref(item)
+    item.cursor = native.prepare_content(b"/Name Unknown", lambda _: item, KWD)
+    assert item.cursor is not None
+    del item
+    gc.collect()
+    assert ref() is None
 
 
 @pytest.mark.parametrize("content", [
@@ -270,6 +330,90 @@ def test_dispatch_and_stack_fallback_match_pdfminer(
         assert _typed(getattr(actual, field)) == _typed(getattr(expected, field))
     assert _typed(vars(actual.textstate)) == _typed(vars(expected.textstate))
     assert _typed(vars(actual.graphicstate)) == _typed(vars(expected.graphicstate))
+
+
+def test_cursor_reads_live_stack_and_handlers_and_never_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+
+    interpreter = _interpreter(ne.NativeInterpreter)
+    replaced = [7]
+    calls = []
+    error = LookupError("handler")
+
+    def first(current, amount):
+        calls.append(("first", amount))
+        current.argstack = replaced
+        ne._OPERATORS["Next"] = (next_handler, 2)
+
+    def next_handler(current, first_arg, last_arg):
+        assert current is interpreter
+        calls.append(("next", first_arg, last_arg))
+        raise error
+
+    def unexpected(*args):
+        pytest.fail("handler ran after the first error")
+
+    monkeypatch.setattr(ne, "_OPERATORS", {"First": (first, 1), "Next": (unexpected, 0),
+                                          "After": (unexpected, 0), "Short": (unexpected, 3)})
+    with pytest.raises(LookupError) as caught:
+        interpreter.execute([_stream(b"1 Short 4 First 2 Next After")])
+    assert caught.value is error
+    assert calls == [("first", 4), ("next", 7, 2)]
+    assert replaced == [7, 2] and interpreter.argstack == []
+    assert interpreter.stream_ids == {1}
+
+
+def test_cursor_does_not_replace_custom_lexer(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pdfgyeol._native")
+    from pdfgyeol import _native_extraction as ne
+
+    events = []
+
+    def reject_cursor(*args):
+        pytest.fail("replaced lexer must supply its own operands")
+
+    def lex(*args):
+        events.append("lex")
+        return [([8], "w"), ([17], None)]
+
+    monkeypatch.setattr(ne, "_parse_content", lex)
+    monkeypatch.setattr(ne, "_prepare_content", reject_cursor)
+    interpreter = _interpreter(ne.NativeInterpreter)
+    interpreter.execute([_stream(b"0 Unknown")])
+    assert events == ["lex"]
+    assert interpreter.graphicstate.linewidth == 8 and interpreter.argstack == [17]
+
+
+def test_cursor_preserves_a_lexer_replaced_before_interpreter_import() -> None:
+    pytest.importorskip("pdfgyeol._native")
+    script = """
+from pdfgyeol import _native
+import sys
+
+assert "pdfgyeol._native_extraction" not in sys.modules
+seen = []
+def lex(*args):
+    seen.append("lex")
+    return [([9], "w")]
+_native.parse_content = lex
+
+from pdfgyeol._native_extraction import NativeInterpreter
+from pdfminer.pdfdevice import PDFDevice
+from pdfminer.pdfinterp import PDFResourceManager
+from pdfminer.pdftypes import PDFStream
+from pdfminer.utils import MATRIX_IDENTITY
+
+resources = PDFResourceManager()
+interpreter = NativeInterpreter(resources, PDFDevice(resources))
+interpreter.init_resources({})
+interpreter.init_state(MATRIX_IDENTITY)
+stream = PDFStream({}, b"0 Unknown")
+stream.set_objid(1, 0)
+interpreter.execute([stream])
+assert interpreter.graphicstate.linewidth == 9 and seen == ["lex"]
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_dispatch_does_not_retry_handler_exception(monkeypatch: pytest.MonkeyPatch) -> None:

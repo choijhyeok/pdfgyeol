@@ -19,7 +19,7 @@ from pdfminer.utils import Matrix, PathSegment, Point, Rect
 from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
 if TYPE_CHECKING:
-    from ._native import ContentDispatch
+    from ._native import ContentCursor, ContentDispatch
 
 _parse_content: Callable[
     [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any]],
@@ -31,6 +31,19 @@ except ImportError:
     _parse_content = None
 else:
     _parse_content = parse_content
+
+_stock_parse_content = None
+_prepare_content: Callable[
+    [bytes, Callable[[str | bytes], Any], Callable[[bytes], Any]],
+    "ContentCursor | None",
+] | None
+try:
+    from ._native import _content_list_parser, prepare_content
+except ImportError:
+    _prepare_content = None
+else:
+    _stock_parse_content = _content_list_parser
+    _prepare_content = prepare_content
 
 _Operator = tuple[Callable[..., None], int]
 _prepare_dispatch: Callable[
@@ -127,7 +140,11 @@ class NativeInterpreter(PDFPageInterpreter):
                 return
 
         # A declined plan has not invoked any handlers or changed stream IDs.
-        ops = _parse_content(data, LIT, KWD)
+        ops: ContentCursor | list[tuple[list[Any], str | None]] | None
+        if _prepare_content is not None and _parse_content is _stock_parse_content:
+            ops = _prepare_content(data, LIT, KWD)
+        else:
+            ops = _parse_content(data, LIT, KWD)
         if ops is None:
             super().execute(streams)
             return
