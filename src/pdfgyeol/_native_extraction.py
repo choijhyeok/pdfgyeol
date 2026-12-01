@@ -181,8 +181,9 @@ class NativePageAggregator(PDFPageAggregatorWithMarkedContent):
                         plan = _straight_line(self.ctm, move, line)
                     except (TypeError, OverflowError):
                         pass
-            elif length in (5, 6) and _USE_NATIVE_CLOSED_RECT:
-                rect_candidate = type(self) is NativePageAggregator
+            elif length in (5, 6) and _USE_NATIVE_CLOSED_RECT and type(self) is NativePageAggregator:
+                tail = path[-1]
+                rect_candidate = type(tail) is tuple and len(tail) == 1 and type(tail[0]) is str and tail[0] == "h"
         if plan is None:
             # Compound paths recursively call this override. Keep their
             # children in stock rendering once the parent is declined.

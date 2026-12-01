@@ -98,6 +98,52 @@ def test_public_rectangle_paint_in_nested_form(paint, tmp_path, monkeypatch):
     assert extract_pdf(pdf) == observed
 
 
+def test_closed_rectangle_keeps_live_graphics_add_and_tag_order(paint, monkeypatch):
+    nx, kernel = paint
+    records = []
+    path = _closed(duplicate=True)
+    calls = []
+    original = kernel.closed_rectangle
+
+    def planned(matrix, path):
+        result = original(matrix, path)
+        assert result is not None
+        calls.append(path)
+        return result
+
+    def observe(name, value):
+        records.append(name)
+        return value
+
+    class State:
+        linewidth = property(lambda _: observe("width", 2.5))
+        scolor = property(lambda _: observe("stroke", (0.1, 0.2, 0.3)))
+        ncolor = property(lambda _: observe("fill", 0.5))
+        dash = property(lambda _: observe("dash", ([3.0], 1.0)))
+
+    class Container(LTPage):
+        def add(self, item):
+            records.append("add")
+            super().add(item)
+            device.cur_mcid = 42
+
+    monkeypatch.setattr(kernel, "closed_rectangle", planned)
+    results = []
+    for enabled in (False, True):
+        device = _device(nx, (1, 0, 0, 1, 0, 0))
+        device.cur_item = Container(1, (0, 0, 200, 200))
+        stock_tag = device.tag_cur_item
+        device.tag_cur_item = lambda: (records.append("tag"), stock_tag())
+        monkeypatch.setattr(nx, "_USE_NATIVE_CLOSED_RECT", enabled)
+        records.clear()
+        device.paint_path(State(), True, True, False, path)
+        assert records == ["width", "stroke", "fill", "dash", "add", "tag"]
+        assert device.cur_item._objs[0].mcid == 42
+        results.append(_typed(device.cur_item._objs[0].__dict__))
+    assert results[0] == results[1]
+    assert calls == [path]
+
+
 @pytest.mark.parametrize("hook", ["matrix", "parent", "factory", "ctm", "number", "same-function-code"])
 def test_closed_rectangle_defers_before_observable_hook(paint, hook, monkeypatch):
     nx, kernel = paint

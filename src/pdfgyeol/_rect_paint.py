@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 import sys
 from hashlib import sha256
-from types import BuiltinFunctionType, CodeType, FunctionType
+from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING
 
 from pdfminer import converter
@@ -129,11 +129,12 @@ def _dependencies_are_stock(wrapper: object, analyzer: object) -> bool:
 def prepare_rectangle(
     device: NativePageAggregator, path: list[PathSegment],
 ) -> tuple[Rect, list[PathSegment]] | None:
-    if closed_rectangle is None:
+    if closed_rectangle is None or type(converter) is not ModuleType:
         return None
+    scope = converter.__dict__
     mro = type(device).__mro__
     if mro[1:4] != (
-        PDFPageAggregatorWithMarkedContent, converter.PDFPageAggregator, converter.PDFLayoutAnalyzer,
+        PDFPageAggregatorWithMarkedContent, scope.get("PDFPageAggregator"), scope.get("PDFLayoutAnalyzer"),
     ):
         return None
     if "paint_path" in mro[2].__dict__:
