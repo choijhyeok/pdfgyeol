@@ -83,13 +83,17 @@ _SIGNATURES = {
         "34f6009b6b81061fda20dc1df44ee8aa8baa462f7a0ba93a134584dd69da4707",
     ),
 }
-_codes: tuple[object, ...] = ()
+# The first four entries are the audited roots, followed by their nested code.
+_codes: tuple[CodeType, ...] = ()
 _PLAIN_BUILTINS = {"str": _STR, "float": (0.0).__class__}
 
 
 def _builtin_type(value: Any, name: str) -> bool:
-    return (_TYPE(value) is _TYPE and value.__module__ == "builtins"
-            and value.__name__ == name and not (value.__flags__ & (1 << 9)))
+    if _TYPE(value) is not _TYPE or value.__flags__ & (1 << 9):
+        return False
+    module, actual_name = value.__module__, value.__name__
+    return (_TYPE(module) is _STR and _TYPE(actual_name) is _STR
+            and module == "builtins" and actual_name == name)
 
 
 def _builtin_function(value: Any, owner: ModuleType, name: str) -> bool:
@@ -154,11 +158,14 @@ def _dependencies_are_stock(wrapper: Any, analyzer: Any) -> bool:
             or "zip" in names or not _builtin_type(intrinsics.get("zip"), "zip")):
         return False
     codes = paint_codes((wrapper, analyzer, names.get("apply_matrix_pt"), names.get("cast")), FunctionType, CodeType)
-    if codes is None or _monitoring_active(codes):
+    if codes is None:
         return False
-    if (_codes and _codes[0] is codes[0] and _codes[1] is codes[1]
-            and _codes[2] is codes[2] and _codes[3] is codes[3]):
-        return True
+    cached = _codes
+    if (cached and cached[0] is codes[0] and cached[1] is codes[1]
+            and cached[2] is codes[2] and cached[3] is codes[3]):
+        return not _monitoring_active(cached)
+    if _monitoring_active(codes):
+        return False
     # These operations see only exact primitive code constants. A replaced
     # builtin must never run as part of checking the dependency's signature.
     scope = builtins.__dict__
@@ -179,8 +186,15 @@ def _dependencies_are_stock(wrapper: Any, analyzer: Any) -> bool:
             return False
     except _CODE_VALUE_ERROR:
         return False
-    _codes = codes
-    return True
+    tree: list[Any] = [*codes]
+    for code in tree:
+        for constant in code.co_consts:
+            if _TYPE(constant) is CodeType:
+                tree.append(constant)
+    current = _TUPLE(tree)
+    _codes = current
+    # A cached tree does not capture the live local event masks.
+    return not _monitoring_active(current)
 
 
 def prepare_rectangle(

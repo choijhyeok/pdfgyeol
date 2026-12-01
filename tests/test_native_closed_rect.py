@@ -3,6 +3,7 @@
 import builtins
 import sys
 from importlib.metadata import version
+from types import CodeType
 
 import pytest
 from pdfminer import converter
@@ -315,3 +316,84 @@ def test_closed_rectangle_defers_before_observing_stock_paint(paint, monkeypatch
     assert failure is (stop if raises else None)
     assert observed == [target] * (1 if raises else 3)
     assert len(device.cur_item._objs) == (0 if raises else 3)
+
+
+@pytest.mark.parametrize("change_code", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_closed_rectangle_observes_live_nested_code(paint, monkeypatch, change_code, raises):
+    nx, kernel = paint
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:
+        pytest.skip("requires CPython code-local monitoring")
+    device = _device(nx, (1, 0, 0, 1, 0, 0))
+    state, path = PDFGraphicState(), _closed()
+    stock = converter.PDFLayoutAnalyzer.paint_path
+    original = stock.__code__
+    calls = []
+    real = kernel.closed_rectangle
+
+    def counted(*args):
+        calls.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(kernel, "closed_rectangle", counted)
+    device.paint_path(state, True, True, False, path)
+    assert len(calls) == 1
+    current = original
+    if change_code:
+        current = original.replace(co_consts=tuple(
+            c.replace() if type(c) is CodeType else c for c in original.co_consts
+        ))
+        monkeypatch.setattr(stock, "__code__", current)
+    target = next(c for c in current.co_consts if type(c) is CodeType and c.co_name == "<genexpr>")
+    stop = LookupError("nested paint")
+    seen = []
+
+    def callback(code, _offset):
+        seen.append(code)
+        if raises:
+            raise stop
+
+    tool, event = 4, monitoring.events.PY_START
+    monitoring.use_tool_id(tool, "pdfgyeol test")
+    monitoring.register_callback(tool, event, callback)
+    monitoring.set_local_events(tool, target, event)
+    try:
+        if raises:
+            with pytest.raises(LookupError) as error:
+                device.paint_path(state, True, True, False, path)
+            assert error.value is stop
+        else:
+            device.paint_path(state, True, True, False, path)
+        assert seen == [target]
+        assert len(calls) == 1
+    finally:
+        monitoring.set_local_events(tool, target, 0)
+        monitoring.register_callback(tool, event, None)
+        monitoring.free_tool_id(tool)
+    device.paint_path(state, True, True, False, path)
+    assert len(calls) == 2
+    assert len(device.cur_item._objs) == (2 if raises else 3)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_closed_rectangle_rejects_heap_type_before_comparing_module(paint, monkeypatch, warm):
+    nx, kernel = paint
+    device = _device(nx, (1, 0, 0, 1, 0, 0))
+    path = _closed()
+    monkeypatch.setattr(kernel, "_codes", ())
+    if warm:
+        assert kernel.prepare_rectangle(device, path) is not None
+
+    class ObservedModule:
+        def __eq__(self, other):
+            pytest.fail("stock paint never compares zip class metadata")
+
+    class AlternateZip(zip):
+        __module__ = ObservedModule()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "zip", AlternateZip)
+        device.paint_path(PDFGraphicState(), True, False, False, path)
+    assert len(device.cur_item._objs) == 1
+    assert type(device.cur_item._objs[0]) is LTRect
