@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 from dataclasses import replace
+import subprocess
+import sys
 
 import pytest
 
@@ -19,6 +21,114 @@ def text(name, index, x0, top, x1, bottom, *, upright=True, size=3):
 
 def prepare(items):
     return native.prepare_line_page(tuple(items), 2, (TextFragment, BBox, TextStyle))
+
+
+def test_project_line_groups_preserves_objects_and_the_index_api(monkeypatch):
+    a = text("first", 0, 1, 1, 2, 4)
+    b = text("second", 1, 5, 1, 6, 4)
+    prepared = prepare((a, b))
+    projected = _native_layout._Groups(prepared, (a, b), 2)
+    cases = ([b, a, a], (b, a, a), [], ())
+    choices = []
+    project = native.project_line_groups
+
+    def record(method, items):
+        result = project(method, items)
+        assert method.__self__ is prepared
+        assert result is not False
+        choices.append(items)
+        return result
+
+    monkeypatch.setattr(_native_layout, "_project_line_groups", record)
+    for items in cases:
+        indices = prepared.groups(items)
+        groups = projected._project(items, LayoutConfig(), layout._line_groups)
+        assert all(type(index) is int for group in indices for index in group)
+        for group, positions in zip(groups, indices, strict=True):
+            assert all(obj is items[pos] for obj, pos in zip(group, positions, strict=True))
+    assert all(sequence is items for sequence, items in zip(choices, cases, strict=True))
+
+
+def test_project_line_groups_uses_one_resolved_descriptor_and_current_index_protocol():
+    item = text("first", 0, 1, 1, 2, 4)
+    events = []
+    error = LookupError("second custom index")
+
+    class Index:
+        def __init__(self, name):
+            self.name = name
+
+        def __index__(self):
+            events.append(self.name)
+            if self.name == "second":
+                raise error
+            return 0
+
+    # This too is an exact C function. Its entry and receiver are unrelated
+    # to the line kernel, so the Python path must consume its result.
+    class Alternate:
+        @property
+        def groups(self):
+            events.append("resolve")
+            return {(item,): [[Index("first"), Index("second")]]}.get
+
+    wrapped = _native_layout._Groups(Alternate(), (item,), 2)
+    with pytest.raises(LookupError) as caught:
+        wrapped._project((item,), LayoutConfig(), layout._line_groups)
+    assert caught.value is error
+    assert events == ["resolve", "first", "second"]
+
+
+def test_project_line_groups_decline_passes_the_same_input_to_stock():
+    events = []
+    error = LookupError("stock")
+    config = LayoutConfig()
+
+    class AlternateList(list):
+        def __iter__(self):
+            raise AssertionError("native checked a custom iterable")
+
+    items = AlternateList()
+
+    def stock(current, settings):
+        assert current is items and settings is config
+        events.append("stock")
+        raise error
+
+    prepared = prepare(())
+    wrapped = _native_layout._Groups(prepared, (), 2)
+    with pytest.raises(LookupError) as caught:
+        wrapped._project(items, config, stock)
+    assert caught.value is error
+    assert events == ["stock"]
+
+
+def test_project_line_groups_does_not_capture_a_replaced_descriptor_at_import():
+    script = """
+from pdfgyeol import _native
+from pdfgyeol.layout_models import LayoutConfig
+from pdfgyeol.models import BBox, TextFragment, TextStyle
+
+original = _native.LinePage.groups
+prepared = _native.prepare_line_page((), 2, (TextFragment, BBox, TextStyle))
+events = []
+class Earlier:
+    def __get__(self, instance, owner):
+        events.append("resolve")
+        def current(items):
+            events.append("call")
+            return [[]]
+        return current
+_native.LinePage.groups = Earlier()
+from pdfgyeol import _native_layout
+
+wrapped = _native_layout._Groups(prepared, (), 2)
+assert wrapped._project([], LayoutConfig(), None) == [[]]
+assert events == ["resolve", "call"]
+_native.LinePage.groups = original
+assert _native.project_line_groups(prepared.groups, []) == []
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_bucket_visit_order_negative_floor_and_inclusive_center():

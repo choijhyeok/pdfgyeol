@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::CStr;
+use std::sync::OnceLock;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCFunction, PyFloat, PyInt, PyList, PyTuple, PyType};
@@ -432,11 +434,12 @@ pub(crate) fn project_line_groups(
     let Ok(method) = method.cast_exact::<PyCFunction>() else {
         return Ok(unrecognized());
     };
-    // Compare to PyO3's compiled groups trampoline, not a mutable class
-    // attribute or the Python name. Neither C API call invokes the method.
-    let stock = LinePage::__pymethod_groups__ as *const ();
+    static STOCK: OnceLock<Option<ffi::PyCFunction>> = OnceLock::new();
+    let Some(stock) = *STOCK.get_or_init(|| compiled_groups_entry(py)) else {
+        return Ok(unrecognized());
+    };
     let entry = unsafe { ffi::PyCFunction_GetFunction(method.as_ptr()) };
-    if entry.map(|function| function as *const ()) != Some(stock) {
+    if !entry.is_some_and(|function| std::ptr::fn_addr_eq(function, stock)) {
         return Ok(unrecognized());
     }
     // A bound C function keeps its receiver alive for this call.
@@ -450,6 +453,28 @@ pub(crate) fn project_line_groups(
         Some(groups) => groups.into_any().unbind(),
         None => py.None(),
     })
+}
+
+fn compiled_groups_entry(py: Python<'_>) -> Option<ffi::PyCFunction> {
+    // This is the native type's method table, which survives Python descriptor
+    // replacements. It supplies the C entry installed by PyO3.
+    let ty = py.get_type::<LinePage>();
+    let mut methods = unsafe { ffi::PyType_GetSlot(ty.as_type_ptr(), ffi::Py_tp_methods) }
+        .cast::<ffi::PyMethodDef>();
+    if methods.is_null() {
+        return None;
+    }
+    // Py_tp_methods entries and C strings are valid up to the null sentinel
+    // for the lifetime of the type. We only store the native code address.
+    unsafe {
+        while !(*methods).ml_name.is_null() {
+            if CStr::from_ptr((*methods).ml_name).to_bytes() == b"groups" {
+                return Some((*methods).ml_meth.PyCFunction);
+            }
+            methods = methods.add(1);
+        }
+    }
+    None
 }
 
 fn compare(left: f64, right: f64) -> Ordering {
