@@ -138,6 +138,21 @@ class ParsedDocument:
                           allow_nan=False, indent=indent) + "\n"
 
 
+def to_compact_json_bytes(document: ParsedDocument, *, rust: bool = False) -> bytes:
+    """Return compact UTF-8 JSON bytes with a final LF.
+
+    The default calls `document.to_json(indent=None)` once. Request Rust for
+    unmodified `parse_pdf` results with the standard encoder. If the native
+    writer or the verified standard encoder is unavailable, use the Python
+    path. An error after Rust starts reading the document propagates.
+    """
+    if rust:
+        from ._compact_json import _compact_utf8_profile
+
+        return _compact_utf8_profile(document)[0]
+    return document.to_json(indent=None).encode("utf-8")
+
+
 @cache
 def _field_names(cls: type[Any]) -> tuple[str, ...]:
     if not is_dataclass(cls):

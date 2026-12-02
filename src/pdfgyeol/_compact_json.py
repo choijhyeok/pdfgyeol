@@ -1,9 +1,4 @@
-"""Private opt-in compact output for unmodified models from parse_pdf.
-
-Choosing rust=True requests a closed schema and a separate encoder. Use the
-default here when a custom encoder, model hook, or original observation order
-is required. There is no connection to the public API or CLI.
-"""
+"""Native admission and writer setup for compact JSON bytes."""
 
 from collections.abc import Callable
 from dataclasses import fields
@@ -149,22 +144,17 @@ def _stock_json_encoder() -> bool:
     )
 
 
-def _compact_utf8(
-    document: ParsedDocument, *, rust: bool = False, indent: int | None = None,
-) -> bytes:
-    return _compact_utf8_profile(document, rust=rust, indent=indent)[0]
-
-
 def _compact_utf8_profile(
-    document: ParsedDocument, *, rust: bool = False, indent: int | None = None,
+    document: ParsedDocument,
 ) -> tuple[bytes, tuple[int, int, int] | None]:
-    if (not rust or indent is not None or type(document) is not ParsedDocument
-            or not _stock_json_encoder()):
-        return document.to_json(indent=indent).encode("utf-8"), None
+    if type(document) is not ParsedDocument:
+        return document.to_json(indent=None).encode("utf-8"), None
     try:
         from ._native import _write_compact_json
     except ImportError:
-        return document.to_json(indent=indent).encode("utf-8"), None
+        return document.to_json(indent=None).encode("utf-8"), None
+    if not _stock_json_encoder():
+        return document.to_json(indent=None).encode("utf-8"), None
 
     # Prepare schema names only. The Rust writer reads values once as it
     # writes. If a late unsupported value fails, do not replay model getters.

@@ -1,13 +1,59 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::io::Write;
 use std::time::Instant;
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
-type SchemaInput<'py> = Vec<(Bound<'py, PyType>, Vec<Bound<'py, PyString>>, bool)>;
 type PhaseTimes = (u64, u64, u64);
+
+fn reserve_error(_: TryReserveError) -> PyErr {
+    PyMemoryError::new_err(())
+}
+
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Output {
+    #[inline]
+    fn reserve(&mut self, additional: usize) -> PyResult<()> {
+        if additional > self.0.capacity() - self.0.len() {
+            self.grow(additional)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn grow(&mut self, additional: usize) -> PyResult<()> {
+        self.0.try_reserve(additional).map_err(reserve_error)
+    }
+
+    #[inline]
+    fn push(&mut self, value: u8) -> PyResult<()> {
+        self.reserve(1)?;
+        self.0.push(value);
+        Ok(())
+    }
+
+    #[inline]
+    fn extend(&mut self, value: &[u8]) -> PyResult<()> {
+        self.reserve(value.len())?;
+        self.0.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn into_bytes(self, py: Python<'_>) -> PyResult<Bound<'_, PyBytes>> {
+        let len = isize::try_from(self.0.len()).map_err(|_| PyMemoryError::new_err(()))?;
+        // CPython copies the initialized slice once. A null return carries
+        // its exception and must be checked before constructing a Bound.
+        unsafe {
+            let bytes = ffi::PyBytes_FromStringAndSize(self.0.as_ptr().cast(), len);
+            Ok(Bound::from_owned_ptr_or_err(py, bytes)?.cast_into_unchecked())
+        }
+    }
+}
 
 struct Field<'py> {
     name: Bound<'py, PyString>,
@@ -28,26 +74,31 @@ struct Schema<'py> {
 impl<'py> Schema<'py> {
     fn new(
         py: Python<'py>,
-        input: SchemaInput<'py>,
+        input: &Bound<'py, PyList>,
         page_kind: &Bound<'py, PyType>,
     ) -> PyResult<Self> {
-        let mut records = HashMap::with_capacity(input.len());
-        for (class, names, document) in input {
-            let fields = names
-                .into_iter()
-                .map(|name| {
-                    let name_text = name.to_str()?;
-                    let mut key = Vec::new();
-                    quoted(&mut key, name_text.as_bytes());
-                    key.extend_from_slice(b": ");
-                    let omit_none = document && name_text == "insurance";
-                    Ok(Field {
-                        name,
-                        key,
-                        omit_none,
-                    })
-                })
-                .collect::<PyResult<Vec<_>>>()?;
+        let mut records = HashMap::new();
+        records.try_reserve(input.len()).map_err(reserve_error)?;
+        for entry in input.iter() {
+            let (class, names, document) =
+                entry.extract::<(Bound<'py, PyType>, Bound<'py, PyTuple>, bool)>()?;
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(names.len())
+                .map_err(reserve_error)?;
+            for name in names.iter() {
+                let name = name.cast_into_exact::<PyString>()?;
+                let name_text = name.to_str()?;
+                let mut key = Output::default();
+                quoted(&mut key, name_text.as_bytes())?;
+                key.extend(b": ")?;
+                let omit_none = document && name_text == "insurance";
+                fields.push(Field {
+                    name,
+                    key: key.0,
+                    omit_none,
+                });
+            }
             records.insert(class.as_ptr() as usize, fields);
         }
         Ok(Self {
@@ -65,9 +116,9 @@ impl<'py> Schema<'py> {
     }
 }
 
-fn quoted(output: &mut Vec<u8>, value: &[u8]) {
+fn quoted(output: &mut Output, value: &[u8]) -> PyResult<()> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    output.push(b'"');
+    output.push(b'"')?;
     let mut begin = 0;
     for (end, &byte) in value.iter().enumerate() {
         let escape: &[u8] = match byte {
@@ -81,18 +132,23 @@ fn quoted(output: &mut Vec<u8>, value: &[u8]) {
             0..=31 => b"",
             _ => continue,
         };
-        output.extend_from_slice(&value[begin..end]);
+        output.extend(&value[begin..end])?;
         if escape.is_empty() {
-            output.extend_from_slice(b"\\u00");
-            output.push(HEX[(byte >> 4) as usize]);
-            output.push(HEX[(byte & 15) as usize]);
+            output.extend(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(byte >> 4) as usize],
+                HEX[(byte & 15) as usize],
+            ])?;
         } else {
-            output.extend_from_slice(escape);
+            output.extend(escape)?;
         }
         begin = end + 1;
     }
-    output.extend_from_slice(&value[begin..]);
-    output.push(b'"');
+    output.extend(&value[begin..])?;
+    output.push(b'"')
 }
 
 #[derive(Clone, Copy, Default)]
@@ -103,7 +159,7 @@ struct FloatSpelling {
 }
 
 struct Writer {
-    output: Vec<u8>,
+    output: Output,
     floats: Vec<FloatSpelling>,
 }
 
@@ -124,16 +180,13 @@ impl Writer {
             let repr = value.repr()?;
             let bytes = repr.to_str()?.as_bytes();
             if bytes.len() > cached.bytes.len() {
-                self.output.extend_from_slice(bytes);
-                return Ok(());
+                return self.output.extend(bytes);
             }
             cached.bytes[..bytes.len()].copy_from_slice(bytes);
             cached.bits = bits;
             cached.length = bytes.len();
         }
-        self.output
-            .extend_from_slice(&cached.bytes[..cached.length]);
-        Ok(())
+        self.output.extend(&cached.bytes[..cached.length])
     }
 
     fn value(
@@ -143,54 +196,57 @@ impl Writer {
         depth: usize,
     ) -> PyResult<()> {
         if depth > 128 {
-            return Err(PyValueError::new_err(
-                "experimental compact JSON nesting limit",
-            ));
+            return Err(PyValueError::new_err("Rust compact JSON nesting limit"));
         }
         let kind = value.get_type().as_ptr() as usize;
         if schema.strings.contains(&kind) {
             quoted(
                 &mut self.output,
                 value.cast::<PyString>()?.to_str()?.as_bytes(),
-            );
+            )?;
         } else if kind == schema.float {
             self.float(value.cast_exact::<PyFloat>()?)?;
         } else if kind == schema.int {
-            if let Ok(integer) = value.extract::<i64>() {
-                write!(self.output, "{integer}").expect("writing to Vec cannot fail");
-            } else {
-                self.output
-                    .extend_from_slice(value.repr()?.to_str()?.as_bytes());
+            match value.extract::<i64>() {
+                Ok(integer) => {
+                    // The sign and decimal digits of any i64 fit in 20 bytes.
+                    self.output.reserve(20)?;
+                    write!(self.output.0, "{integer}")?;
+                }
+                Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
+                    self.output.extend(value.repr()?.to_str()?.as_bytes())?;
+                }
+                Err(error) => return Err(error),
             }
         } else if value.is_none() {
-            self.output.extend_from_slice(b"null");
+            self.output.extend(b"null")?;
         } else if kind == schema.boolean {
             self.output
-                .extend_from_slice(if value.cast_exact::<PyBool>()?.is_true() {
+                .extend(if value.cast_exact::<PyBool>()?.is_true() {
                     b"true"
                 } else {
                     b"false"
-                });
+                })?;
         } else if kind == schema.tuple || kind == schema.list {
-            self.output.push(b'[');
+            self.output.push(b'[')?;
             if kind == schema.tuple {
                 for (index, item) in value.cast_exact::<PyTuple>()?.iter_borrowed().enumerate() {
                     if index > 0 {
-                        self.output.extend_from_slice(b", ");
+                        self.output.extend(b", ")?;
                     }
                     self.value(&item, schema, depth + 1)?;
                 }
             } else {
                 for (index, item) in value.cast_exact::<PyList>()?.iter().enumerate() {
                     if index > 0 {
-                        self.output.extend_from_slice(b", ");
+                        self.output.extend(b", ")?;
                     }
                     self.value(&item, schema, depth + 1)?;
                 }
             }
-            self.output.push(b']');
+            self.output.push(b']')?;
         } else if let Some(fields) = schema.records.get(&kind) {
-            self.output.push(b'{');
+            self.output.push(b'{')?;
             let mut first = true;
             for field in fields {
                 let member = value.getattr(&field.name)?;
@@ -198,17 +254,15 @@ impl Writer {
                     continue;
                 }
                 if !first {
-                    self.output.extend_from_slice(b", ");
+                    self.output.extend(b", ")?;
                 }
                 first = false;
-                self.output.extend_from_slice(&field.key);
+                self.output.extend(&field.key)?;
                 self.value(&member, schema, depth + 1)?;
             }
-            self.output.push(b'}');
+            self.output.push(b'}')?;
         } else {
-            return Err(PyTypeError::new_err(
-                "unsupported experimental compact JSON value",
-            ));
+            return Err(PyTypeError::new_err("unsupported Rust compact JSON value"));
         }
         Ok(())
     }
@@ -217,21 +271,24 @@ impl Writer {
 #[pyfunction]
 pub(crate) fn _write_compact_json<'py>(
     document: &Bound<'py, PyAny>,
-    records: SchemaInput<'py>,
+    records: &Bound<'py, PyList>,
     page_kind: &Bound<'py, PyType>,
 ) -> PyResult<(Bound<'py, PyBytes>, PhaseTimes)> {
     let start = Instant::now();
     let py = document.py();
     let schema = Schema::new(py, records, page_kind)?;
+    let mut floats = Vec::new();
+    floats.try_reserve_exact(8192).map_err(reserve_error)?;
+    floats.resize(8192, FloatSpelling::default());
     let mut writer = Writer {
-        output: Vec::new(),
-        floats: vec![FloatSpelling::default(); 8192],
+        output: Output::default(),
+        floats,
     };
     let ready = Instant::now();
     writer.value(document, &schema, 0)?;
-    writer.output.push(b'\n');
+    writer.output.push(b'\n')?;
     let encoded = Instant::now();
-    let result = PyBytes::new(py, &writer.output);
+    let result = writer.output.into_bytes(py)?;
     let published = Instant::now();
     Ok((
         result,

@@ -113,6 +113,8 @@ East
 
 `document.to_dict()`와 `document.to_json()`으로 CLI와 같은 구조를 얻을 수 있습니다. 영역 순서는 `pages[].layout.reading_order`에 있고, 영역·줄에서 `pages[].source.fragments`의 원문 글자와 좌표를 참조할 수 있습니다. [API와 JSON 문서](docs/api-cli.md#구조와-읽기-순서)
 
+compact UTF-8 바이트가 필요하면 `pdfgyeol.to_compact_json_bytes(document)`를 사용하세요. 기본값은 Python 인코더입니다. 수정하지 않은 파싱 결과에는 `rust=True`로 선택 가속기를 요청할 수 있습니다. [반환값과 지원 범위](docs/api-cli.md#compact-utf-8-바이트)
+
 ## 선택 기능 Decision
 
 Decision은 기본으로 꺼져 있습니다. Python에서 `pdfgyeol.host`를 선택하면 이후 `parse_pdf()` 호출에서 모호한 영역을 채점합니다. Azure의 System One 배포를 사용하려면 배포의 전체 채점 URL과 API 키를 설정합니다.
