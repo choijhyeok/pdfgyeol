@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -71,6 +72,8 @@ _PAGE_NUMBER = re.compile(r"(?:[-â€“]\s*)?[0-9]{1,6}(?:\s*(?:/\s*[0-9]{1,6}|[-â€
 _NUMBER = re.compile(r"[0-9]+")
 _CONTROLS = str.maketrans({code: " " for code in (*range(32), *range(127, 160), 0x200B, 0xFEFF)})
 _FONT_SUBSET = re.compile(r"^[A-Z]{6}\+")
+_MarginGroups = dict[tuple[str, int, int], dict[int, list[str]]]
+_native_margins: tuple[object, Callable[[_MarginGroups, object], set[str] | None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +287,7 @@ def _inset_box(shapes: list[VectorEvidence], marker: _Line) -> BBox | None:
 
 
 def _running_margins(pages: list[_Page]) -> set[str]:
-    groups: dict[tuple[str, int, int], dict[int, list[str]]] = {}
+    groups: _MarginGroups = {}
     for data in pages:
         source = data.page.source
         if source.width <= 0 or source.height <= 0:
@@ -310,6 +313,11 @@ def _running_margins(pages: list[_Page]) -> set[str]:
             groups.setdefault(key, {}).setdefault(source.page_number, []).append(item.line.id)
     # Running furniture returns at the same position on adjacent pages or on
     # alternating sides. Equal number offsets alone can also describe amounts.
+    native = _native_margins
+    if groups and native is not None and native[0]:
+        repeated = native[1](groups, any)
+        if repeated is not None:
+            return repeated
     return {
         line_id for group in groups.values() for number, line_ids in group.items()
         if any(number + shift in group for shift in (-2, -1, 1, 2))

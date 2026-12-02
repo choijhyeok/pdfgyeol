@@ -11,6 +11,7 @@ use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTu
 
 mod glyphs;
 mod gutter;
+mod insurance_margins;
 mod layout_function;
 mod line_groups;
 mod lines;
@@ -949,5 +950,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_batch_glyph_assembler", module.getattr("assemble_glyphs")?)?;
     module.add_function(wrap_pyfunction!(glyphs::assemble_page_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(lines::assemble_lines, module)?)?;
-    module.add_function(wrap_pyfunction!(vector::straight_line, module)?)
+    module.add_function(wrap_pyfunction!(vector::straight_line, module)?)?;
+    insurance_margins::connect(module)
 }

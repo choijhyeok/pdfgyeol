@@ -1,12 +1,14 @@
 """Insurance annotations over generated PDFs via the public API and CLI."""
 
 from collections import Counter
+import sys
 
+import pytest
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
-from pdfgyeol import DecisionConfig, cli, decision, parse_pdf
+from pdfgyeol import DecisionConfig, cli, decision, insurance, parse_pdf
 from pdfgyeol.insurance import annotate_insurance
 
 _FONT = "HYSMyeongJo-Medium"  # Predefined PDF CID font. No external font fixture.
@@ -267,7 +269,7 @@ def test_statutory_excerpt_and_appendix_are_separate_from_articles(tmp_path):
     ]
 
 
-def test_running_page_numbers_exclude_aligned_sequence_but_keep_body_amounts(tmp_path):
+def test_running_page_numbers_exclude_aligned_sequence_but_keep_body_amounts(tmp_path, monkeypatch):
     path = tmp_path / "counters.pdf"
     canvas = _pdf(path)
     amounts = {1: (70, "101"), 3: (140, "103"), 5: (210, "105")}
@@ -285,6 +287,24 @@ def test_running_page_numbers_exclude_aligned_sequence_but_keep_body_amounts(tmp
     sections = _references(parse_pdf(path, insurance=True))
     assert len(sections) == 1
     assert [line for line in sections[0][3] if line.isdigit()] == ["101", "103", "105"]
+
+    error = LookupError("custom margin test")
+    calls = []
+    margin_code = insurance._running_margins.__code__
+
+    def custom_any(items):
+        caller = sys._getframe(1)
+        if caller.f_code is margin_code or (
+            caller.f_back is not None and caller.f_back.f_code is margin_code
+        ):
+            calls.append("margin")
+            raise error
+        return any(items)
+
+    monkeypatch.setattr(insurance, "any", custom_any, raising=False)
+    with pytest.raises(LookupError) as raised:
+        parse_pdf(path, insurance=True)
+    assert raised.value is error and calls == ["margin"]
 
 
 def test_generic_korean_document_has_no_insurance_annotations(tmp_path):
