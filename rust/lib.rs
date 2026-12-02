@@ -9,6 +9,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTuple, PyType};
 
+mod compact_json;
 mod glyphs;
 mod gutter;
 mod layout_function;
@@ -928,6 +929,7 @@ fn prepare_dispatch(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(compact_json::_write_compact_json, module)?)?;
     module.add_class::<layout_function::LayoutMedian>()?;
     module.add_function(wrap_pyfunction!(gutter::gutter_cut, module)?)?;
     module.add_class::<line_groups::LinePage>()?;

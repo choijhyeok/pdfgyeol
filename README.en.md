@@ -113,6 +113,8 @@ East
 
 Use `document.to_dict()` or `document.to_json()` to get the same structure as the CLI output. Find region order in `pages[].layout.reading_order`. Follow references from regions to lines to look up source characters and coordinates in `pages[].source.fragments`. [API and JSON structure (Korean)](docs/api-cli.md#구조와-읽기-순서)
 
+Use `pdfgyeol.to_compact_json_bytes(document)` for compact UTF-8 bytes. It uses the Python encoder by default. Pass `rust=True` to request the optional native writer for unmodified parse results. [Return value and supported inputs (Korean)](docs/api-cli.md#compact-utf-8-바이트)
+
 ## Optional Decision scoring
 
 Decision is off by default. Set `pdfgyeol.host` to score ambiguous regions in subsequent `parse_pdf()` calls. For Azure System One, supply the deployment's full scoring URL and API key.

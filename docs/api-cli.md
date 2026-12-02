@@ -22,6 +22,24 @@ assert document.to_dict()["schema_version"] == "pdfgyeol.parse/1"
 
 `parse_pdf(path, password=..., layout_config=...)`는 [`extract_pdf`](extraction.md)와 [`infer_page`](layout.md)를 페이지별로 연결합니다. `ParsedDocument.to_json()`은 CLI와 동일한 JSON 문자열을 반환하고, `to_dict()`는 JSON과 동일한 값의 사전·리스트 트리를 반환합니다. 입력 파일이 없거나 파싱에 실패하면 예외가 호출자에게 전달됩니다.
 
+## Compact UTF-8 바이트
+
+```python
+from pdfgyeol import parse_pdf, to_compact_json_bytes
+
+document = parse_pdf("input.pdf")
+data = to_compact_json_bytes(document)            # Python 인코더
+data = to_compact_json_bytes(document, rust=True) # 선택 가속기 요청
+```
+
+`to_compact_json_bytes(document: ParsedDocument, *, rust: bool = False) -> bytes`는 `document.to_json(indent=None).encode("utf-8")`와 같은 형식으로 마지막 LF까지 반환합니다. Rust 경로의 지원 범위는 `parse_pdf`가 반환한 수정하지 않은 `pdfgyeol.parse/1` 모델입니다. 기본·보험·Decision 결과의 필드 순서, 유한 숫자와 음의 0 표기, Unicode와 이스케이프를 보존합니다.
+
+`rust=True`를 요청해도 native writer가 없거나 표준 인코더를 확인할 수 없으면 모델 필드를 읽기 전에 `to_json(indent=None)`에 한 번 위임합니다. 이 범위에는 `json.dumps`나 `json.JSONEncoder` 바인딩을 교체한 경우가 포함됩니다. 사용자 정의 모델, 모델 접근자, 인코더 내부 메서드 변경 또는 기존 인코더의 호출 순서가 필요한 경우에는 기본값인 `rust=False`를 사용하세요. 위임 시 기존 인코더의 예외가 그대로 전달됩니다.
+
+Rust가 모델을 읽기 시작한 뒤 발생한 예외는 호출자에게 전달됩니다. 지원 스키마 밖의 값은 `TypeError`, 비유한 숫자나 과도한 중첩은 `ValueError`, UTF-8로 표현할 수 없는 문자열은 Unicode 인코딩 오류가 날 수 있습니다. 이 경우 Python으로 재시도하지 않습니다. 버퍼 증가 또는 최종 `bytes` 할당이 실패를 반환하면 `MemoryError`가 발생합니다. 출력 전체 버퍼와 최종 `bytes`가 복사 중에 함께 메모리에 있습니다.
+
+들여쓰기와 문자열 반환은 기존 `document.to_json()`을 사용하세요. CLI의 stdout과 파일 출력 동작은 기존 방식입니다.
+
 ## 구조와 읽기 순서
 
 - 최상위 `schema_version`은 `pdfgyeol.parse/1`입니다. `id`, `sha256`, `source_schema_version`, `extractor_version`은 원문과 추출 버전을 식별합니다. `pages`는 파일의 페이지 순서입니다.
