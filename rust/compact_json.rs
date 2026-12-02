@@ -1,13 +1,10 @@
 use std::collections::{HashMap, TryReserveError};
 use std::io::Write;
-use std::time::Instant;
 
-use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
-
-type PhaseTimes = (u64, u64, u64);
 
 fn reserve_error(_: TryReserveError) -> PyErr {
     PyMemoryError::new_err(())
@@ -163,8 +160,29 @@ struct Writer {
     floats: Vec<FloatSpelling>,
 }
 
+fn builtin_repr<'py>(
+    value: &Bound<'py, PyAny>,
+    base: &Bound<'py, PyType>,
+) -> PyResult<Bound<'py, PyString>> {
+    let py = value.py();
+    // Only called on verified int/float instances with their static built-in
+    // base. The base repr slot reads the value without subclass dispatch.
+    unsafe {
+        let slot = ffi::PyType_GetSlot(base.as_type_ptr(), ffi::Py_tp_repr);
+        if slot.is_null() {
+            return Err(PyErr::take(py)
+                .unwrap_or_else(|| PyRuntimeError::new_err("missing built-in numeric repr slot")));
+        }
+        let repr: ffi::reprfunc = std::mem::transmute(slot);
+        Ok(
+            Bound::from_owned_ptr_or_err(py, repr(value.as_ptr()))?
+                .cast_into_exact::<PyString>()?,
+        )
+    }
+}
+
 impl Writer {
-    fn float(&mut self, value: &Bound<'_, PyFloat>) -> PyResult<()> {
+    fn float(&mut self, value: &Bound<'_, PyFloat>, subclass: bool) -> PyResult<()> {
         let number = value.value();
         let bits = number.to_bits();
         if !number.is_finite() {
@@ -177,7 +195,11 @@ impl Writer {
         if cached.bits != bits || cached.length == 0 {
             // Use CPython's spelling for exact floats, including signed zero
             // and the exponent cutoffs. Cache spellings only within this call.
-            let repr = value.repr()?;
+            let repr = if subclass {
+                builtin_repr(value.as_any(), &value.py().get_type::<PyFloat>())?
+            } else {
+                value.repr()?
+            };
             let bytes = repr.to_str()?.as_bytes();
             if bytes.len() > cached.bytes.len() {
                 return self.output.extend(bytes);
@@ -187,6 +209,44 @@ impl Writer {
             cached.length = bytes.len();
         }
         self.output.extend(&cached.bytes[..cached.length])
+    }
+
+    #[inline]
+    fn integer(&mut self, value: &Bound<'_, PyAny>, subclass: bool) -> PyResult<()> {
+        // For a verified PyLong (including subclasses), PyLong_AsLongLong
+        // reads the underlying value without calling the numeric protocol.
+        match value.extract::<i64>() {
+            Ok(integer) => {
+                // The sign and decimal digits of any i64 fit in 20 bytes.
+                self.output.reserve(20)?;
+                write!(self.output.0, "{integer}")?;
+                Ok(())
+            }
+            Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
+                let repr = if subclass {
+                    builtin_repr(value, &value.py().get_type::<PyInt>())?
+                } else {
+                    value.repr()?
+                };
+                self.output.extend(repr.to_str()?.as_bytes())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    fn primitive_subclass(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        // These casts use the concrete built-in type checks, not Python
+        // isinstance or a lookup on the user class.
+        if let Ok(text) = value.cast::<PyString>() {
+            quoted(&mut self.output, text.to_str()?.as_bytes())
+        } else if let Ok(number) = value.cast::<PyFloat>() {
+            self.float(number, true)
+        } else if value.cast::<PyInt>().is_ok() {
+            self.integer(value, true)
+        } else {
+            Err(PyTypeError::new_err("unsupported Rust compact JSON value"))
+        }
     }
 
     fn value(
@@ -205,19 +265,9 @@ impl Writer {
                 value.cast::<PyString>()?.to_str()?.as_bytes(),
             )?;
         } else if kind == schema.float {
-            self.float(value.cast_exact::<PyFloat>()?)?;
+            self.float(value.cast_exact::<PyFloat>()?, false)?;
         } else if kind == schema.int {
-            match value.extract::<i64>() {
-                Ok(integer) => {
-                    // The sign and decimal digits of any i64 fit in 20 bytes.
-                    self.output.reserve(20)?;
-                    write!(self.output.0, "{integer}")?;
-                }
-                Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
-                    self.output.extend(value.repr()?.to_str()?.as_bytes())?;
-                }
-                Err(error) => return Err(error),
-            }
+            self.integer(value, false)?;
         } else if value.is_none() {
             self.output.extend(b"null")?;
         } else if kind == schema.boolean {
@@ -262,7 +312,7 @@ impl Writer {
             }
             self.output.push(b'}')?;
         } else {
-            return Err(PyTypeError::new_err("unsupported Rust compact JSON value"));
+            return self.primitive_subclass(value);
         }
         Ok(())
     }
@@ -273,8 +323,7 @@ pub(crate) fn _write_compact_json<'py>(
     document: &Bound<'py, PyAny>,
     records: &Bound<'py, PyList>,
     page_kind: &Bound<'py, PyType>,
-) -> PyResult<(Bound<'py, PyBytes>, PhaseTimes)> {
-    let start = Instant::now();
+) -> PyResult<Bound<'py, PyBytes>> {
     let py = document.py();
     let schema = Schema::new(py, records, page_kind)?;
     let mut floats = Vec::new();
@@ -284,18 +333,7 @@ pub(crate) fn _write_compact_json<'py>(
         output: Output::default(),
         floats,
     };
-    let ready = Instant::now();
     writer.value(document, &schema, 0)?;
     writer.output.push(b'\n')?;
-    let encoded = Instant::now();
-    let result = writer.output.into_bytes(py)?;
-    let published = Instant::now();
-    Ok((
-        result,
-        (
-            ready.duration_since(start).as_nanos() as u64,
-            encoded.duration_since(ready).as_nanos() as u64,
-            published.duration_since(encoded).as_nanos() as u64,
-        ),
-    ))
+    writer.output.into_bytes(py)
 }

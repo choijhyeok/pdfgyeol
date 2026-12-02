@@ -144,17 +144,15 @@ def _stock_json_encoder() -> bool:
     )
 
 
-def _compact_utf8_profile(
-    document: ParsedDocument,
-) -> tuple[bytes, tuple[int, int, int] | None]:
+def _compact_utf8(document: ParsedDocument) -> bytes:
     if type(document) is not ParsedDocument:
-        return document.to_json(indent=None).encode("utf-8"), None
+        return document.to_json(indent=None).encode("utf-8")
     try:
         from ._native import _write_compact_json
     except ImportError:
-        return document.to_json(indent=None).encode("utf-8"), None
+        return document.to_json(indent=None).encode("utf-8")
     if not _stock_json_encoder():
-        return document.to_json(indent=None).encode("utf-8"), None
+        return document.to_json(indent=None).encode("utf-8")
 
     # Prepare schema names only. The Rust writer reads values once as it
     # writes. If a late unsupported value fails, do not replay model getters.

@@ -147,9 +147,9 @@ def to_compact_json_bytes(document: ParsedDocument, *, rust: bool = False) -> by
     path. An error after Rust starts reading the document propagates.
     """
     if rust:
-        from ._compact_json import _compact_utf8_profile
+        from ._compact_json import _compact_utf8
 
-        return _compact_utf8_profile(document)[0]
+        return _compact_utf8(document)
     return document.to_json(indent=None).encode("utf-8")
 
 

@@ -1,18 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from enum import IntEnum, StrEnum
 from functools import cache
 import json
 import os
 import subprocess
 import sys
 from types import FunctionType, ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
-from pdfgyeol import parse_pdf, to_compact_json_bytes
+from pdfgyeol import DecisionConfig, PageKind, parse_pdf, to_compact_json_bytes
 from pdfgyeol import _compact_json as compact_json
-from pdfgyeol._compact_json import _compact_utf8_profile
 
 
 @pytest.fixture
@@ -27,6 +28,14 @@ def source_pdf(tmp_path):
 @pytest.fixture
 def document(source_pdf):
     return parse_pdf(source_pdf)
+
+
+@pytest.fixture
+def native_writer(monkeypatch):
+    native = pytest.importorskip("pdfgyeol._native")
+    writer = Mock(wraps=native._write_compact_json)
+    monkeypatch.setattr(native, "_write_compact_json", writer)
+    return writer
 
 
 def test_compact_delegates_standard_requests(document, monkeypatch):
@@ -96,9 +105,8 @@ def test_compact_delegates_without_native_writer(document, monkeypatch):
     ],
 )
 def test_compact_retries_stdlib_after_target_config_is_restored(
-    document, monkeypatch, target, missing, remembered,
+    document, monkeypatch, target, missing, remembered, native_writer,
 ):
-    pytest.importorskip("pdfgyeol._native")
     stock_get_path = compact_json.sysconfig.get_path
     expected = document.to_json(indent=None).encode("utf-8")
     setting = "_PYTHON_SYSCONFIGDATA_NAME"
@@ -114,10 +122,11 @@ def test_compact_retries_stdlib_after_target_config_is_restored(
     monkeypatch.setattr(compact_json, "_missing_target_config", None)
     monkeypatch.setattr(compact_json, "sysconfig", SimpleNamespace(get_path=get_path))
     monkeypatch.setenv(setting, target)
-    assert _compact_utf8_profile(document) == (expected, None)
+    assert to_compact_json_bytes(document, rust=True) == expected
     if remembered and missing != target:
         monkeypatch.setitem(sys.modules, missing, ModuleType(missing))
     assert to_compact_json_bytes(document, rust=True) == expected
+    assert native_writer.call_count == 0
     assert lookups == ["stdlib"] * (1 if remembered else 2)
 
     if remembered and missing != target:
@@ -125,8 +134,8 @@ def test_compact_retries_stdlib_after_target_config_is_restored(
     else:
         monkeypatch.delenv(setting)
     for _ in range(2):
-        actual, profile = _compact_utf8_profile(document)
-        assert actual == expected and profile is not None
+        assert to_compact_json_bytes(document, rust=True) == expected
+    assert native_writer.call_count == 2
     assert lookups == ["stdlib"] * (2 if remembered else 3)
 
 
@@ -173,9 +182,10 @@ with patch.object(json, binding, dumps if binding == "dumps" else Encoder):
     else:
         raise AssertionError("replacement encoder did not raise")
     assert calls == ["encode", "encode"]
-from pdfgyeol._compact_json import _compact_utf8_profile
-actual, profile = _compact_utf8_profile(document)
-assert actual == expected and profile is not None
+from pdfgyeol import _native
+with patch.object(_native, "_write_compact_json", wraps=_native._write_compact_json) as writer:
+    assert to_compact_json_bytes(document, rust=True) == expected
+    assert writer.call_count == 1
 """, str(source_pdf), binding, order],
         check=True,
     )
@@ -195,15 +205,14 @@ def test_compact_does_not_compare_user_encoder_metadata(document, monkeypatch):
     replacement.__module__ = Metadata()
     expected = document.to_json(indent=None).encode("utf-8")
     monkeypatch.setattr(json, "dumps", replacement)
-    assert _compact_utf8_profile(document) == (expected, None)
+    assert to_compact_json_bytes(document, rust=True) == expected
 
 
-def test_compact_matches_real_model_and_json_edges(document):
-    native = pytest.importorskip("pdfgyeol._native")
-    assert hasattr(native, "_write_compact_json")
+def test_compact_matches_real_model_and_json_edges(document, native_writer):
     expected = document.to_json(indent=None).encode("utf-8")
-    actual, profile = _compact_utf8_profile(document)
-    assert profile is not None and actual == to_compact_json_bytes(document, rust=True) == expected
+    actual = to_compact_json_bytes(document, rust=True)
+    assert type(actual) is bytes and actual == expected
+    assert native_writer.call_count == 1
 
     parsed = document.pages[0]
     source = parsed.source
@@ -266,8 +275,75 @@ def test_compact_passes_through_getter_failure(document, monkeypatch):
     assert caught.value is sentinel and calls == [document.pages[0]]
 
 
-def test_compact_concurrent_calls_keep_distinct_results(source_pdf, tmp_path):
-    pytest.importorskip("pdfgyeol._native")
+def test_compact_unmodified_public_decision_subclasses(tmp_path, native_writer):
+    class Model(StrEnum):
+        LOCAL = "offline-검증"
+
+    class Threshold(IntEnum):
+        ZERO = 0
+
+    class Probability(float):
+        def __repr__(self):
+            pytest.fail("subclass repr used for a probability")
+
+        def __float__(self):
+            pytest.fail("subclass float conversion used for a probability")
+
+    class Provider:
+        model = Model.LOCAL
+        calls = 0
+
+        def score(self, state, questions):
+            self.calls += 1
+            return {"candidate_0": 0.05, "candidate_1": 0.95}
+
+    path = tmp_path / "two-columns.pdf"
+    canvas = Canvas(str(path), pagesize=(600, 800), invariant=1)
+    for x, y, text in [(40, 700, "Seed"), (340, 700, "Cost"), (40, 670, "Peas"), (340, 670, "12")]:
+        canvas.drawString(x, y, text)
+    canvas.save()
+
+    for threshold in (0.55, Threshold.ZERO, Probability(0.55), Probability(-0.0)):
+        provider = Provider()
+        document = parse_pdf(path, decision_config=DecisionConfig(enabled=True, min_score=threshold),
+                             provider=provider)
+        record, = document.pages[0].decisions
+        assert provider.calls == 1 and record.model is provider.model and record.min_score is threshold
+        expected = to_compact_json_bytes(document)
+        assert to_compact_json_bytes(document, rust=True) == expected
+    assert native_writer.call_count == 4
+
+
+def test_native_compact_formats_numeric_subclasses_without_protocols(native_writer):
+    def unexpected(*args):
+        pytest.fail("called user-defined numeric, string or metadata protocol")
+
+    class QuietType(type):
+        __getattribute__ = unexpected
+
+    class Text(str, metaclass=QuietType):
+        __str__ = __repr__ = unexpected
+
+    class Number(int, metaclass=QuietType):
+        __repr__ = __str__ = __int__ = __index__ = __float__ = unexpected
+
+    class Probability(float, metaclass=QuietType):
+        __repr__ = __str__ = __int__ = __index__ = __float__ = unexpected
+
+    integers = [-2**63 - 1, -2**63, -1, 0, 2**63 - 1, 2**63, (2**255) + 1]
+    values = ["한글\n\t", *integers, True, False, -0.0, 1e21]
+    subtypes = [Text(values[0]), *(Number(n) for n in integers), True, False,
+                Probability(-0.0), Probability(1e21)]
+    for row in (values, subtypes, subtypes + values):
+        expected = json.dumps(row, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+        output = native_writer(row, [], PageKind)
+        assert type(output) is bytes and output == expected
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Out of range float"):
+            native_writer(Probability(value), [], PageKind)
+
+
+def test_compact_concurrent_calls_keep_distinct_results(source_pdf, tmp_path, native_writer):
     other_pdf = tmp_path / "other.pdf"
     canvas = Canvas(str(other_pdf), pagesize=(280.25, 320), invariant=1)
     canvas.drawString(32.125, 140.25, "A different page")
@@ -277,10 +353,9 @@ def test_compact_concurrent_calls_keep_distinct_results(source_pdf, tmp_path):
     assert expected[0] != expected[1]
 
     def encode(index):
-        output, profile = _compact_utf8_profile(docs[index])
-        assert profile is not None
-        return output
+        return to_compact_json_bytes(docs[index], rust=True)
 
     order = (0, 1, 1, 0) * 4
     with ThreadPoolExecutor(max_workers=4) as workers:
         assert list(workers.map(encode, order)) == [expected[index] for index in order]
+    assert native_writer.call_count == len(order)
