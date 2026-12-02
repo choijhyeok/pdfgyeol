@@ -65,6 +65,12 @@ class TextFragment:
     advance: float
 
 
+_SOURCE_GLYPH_FACTORIES = tuple(
+    (cls, cls.__dict__["__init__"], tuple((name, cls.__dict__[name]) for name in cls.__slots__))
+    for cls in (BBox, TextStyle, TextFragment, PatternColor)
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PathSegment:
     operator: str
