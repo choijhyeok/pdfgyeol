@@ -1,8 +1,10 @@
 from dataclasses import replace
+from functools import cache
 import json
+import os
 import subprocess
 import sys
-from types import FunctionType
+from types import FunctionType, SimpleNamespace
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
@@ -41,13 +43,33 @@ def test_experiment_delegates_standard_requests(document, monkeypatch):
     assert calls == [None, None, 2]
 
 
-def test_experiment_cannot_verify_stdlib_with_missing_target_config(monkeypatch):
-    def get_path(name):
-        assert name == "stdlib"
-        raise ModuleNotFoundError(name="missing_target_config")
+def test_experiment_retries_stdlib_after_target_config_is_restored(document, monkeypatch):
+    pytest.importorskip("pdfgyeol._native")
+    stock_get_path = experiment.sysconfig.get_path
+    expected = document.to_json(indent=None).encode("utf-8")
+    setting = "_PYTHON_SYSCONFIGDATA_NAME"
+    target = "missing_target_config"
+    lookups = []
 
-    monkeypatch.setattr(experiment.sysconfig, "get_path", get_path)
-    assert experiment._stdlib_dumps.__wrapped__() is None
+    def get_path(name):
+        lookups.append(name)
+        if os.environ.get(setting) == target:
+            raise ModuleNotFoundError(name=target)
+        return stock_get_path(name)
+
+    monkeypatch.setattr(experiment, "_stdlib_dumps", cache(experiment._stdlib_dumps.__wrapped__))
+    monkeypatch.setattr(experiment, "_missing_target_config", None)
+    monkeypatch.setattr(experiment, "sysconfig", SimpleNamespace(get_path=get_path))
+    monkeypatch.setenv(setting, target)
+    for _ in range(2):
+        assert _compact_utf8_profile(document, rust=True) == (expected, None)
+    assert lookups == ["stdlib"]
+
+    monkeypatch.delenv(setting)
+    for _ in range(2):
+        actual, profile = _compact_utf8_profile(document, rust=True)
+        assert actual == expected and profile is not None
+    assert lookups == ["stdlib", "stdlib"]
 
 
 @pytest.mark.parametrize("binding", ["dumps", "JSONEncoder"])

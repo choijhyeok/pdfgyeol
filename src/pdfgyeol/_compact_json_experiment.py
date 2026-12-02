@@ -5,11 +5,13 @@ default here when a custom encoder, model hook, or original observation order
 is required. There is no connection to the public API or CLI.
 """
 
+from collections.abc import Callable
 from dataclasses import fields
 from functools import cache
 from gc import get_referents
 import json
 from json import encoder
+import os
 from pathlib import Path
 import sys
 import sysconfig
@@ -44,16 +46,39 @@ _CODE_FIELDS = (
     "co_cellvars", "co_flags", "co_argcount", "co_posonlyargcount",
     "co_kwonlyargcount", "co_nlocals", "co_stacksize", "co_exceptiontable",
 )
+_SYSCONFIG_OVERRIDE = "_PYTHON_SYSCONFIGDATA_NAME"
+_missing_target_config: tuple[Callable[[str], str], str | None, str] | None = None
+
+
+class _UnavailableStdlibConfig(Exception):
+    """The target config is missing, so the stdlib path cannot be verified."""
 
 
 @cache
 def _stdlib_dumps() -> tuple[CodeType, tuple[str, str]] | None:
+    global _missing_target_config
     # Compile the interpreter's stdlib source without executing it or
     # treating the callable installed at import time as a reference.
+    get_path = sysconfig.get_path
+    override = os.environ.get(_SYSCONFIG_OVERRIDE)
+    if _missing_target_config is not None:
+        failed_get_path, failed_override, failed_target = _missing_target_config
+        # CPython can leave partially initialized sysconfig data after an
+        # import failure. Wait for a change to the failed target or lookup.
+        if (get_path is failed_get_path and override == failed_override
+                and sys.modules.get(failed_target) is None):
+            raise _UnavailableStdlibConfig
+    _missing_target_config = None
     try:
-        stdlib = sysconfig.get_path("stdlib")
-    except ModuleNotFoundError:
-        return None
+        stdlib = get_path("stdlib")
+    except ModuleNotFoundError as error:
+        if type(error) is ModuleNotFoundError:
+            missing = error.name
+            if type(missing) is str and (missing == override or missing.startswith("_sysconfigdata")):
+                _missing_target_config = get_path, override, missing
+        # functools.cache records return values only. Other reference
+        # failures keep their existing cache behavior below.
+        raise _UnavailableStdlibConfig from error
     source = Path(stdlib) / "json" / "__init__.py"
     try:
         real_source = source.resolve(strict=True)
@@ -95,7 +120,12 @@ def _stock_json_encoder() -> bool:
         return False
     # Read the exact function's code without an audited __code__ lookup.
     codes = [value for value in get_referents(dumps) if type(value) is CodeType]
-    reference = _stdlib_dumps() if len(codes) == 1 else None
+    if len(codes) != 1:
+        return False
+    try:
+        reference = _stdlib_dumps()
+    except _UnavailableStdlibConfig:
+        return False
     if reference is None:
         return False
     code = codes[0]
