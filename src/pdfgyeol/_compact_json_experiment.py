@@ -6,7 +6,14 @@ is required. There is no connection to the public API or CLI.
 """
 
 from dataclasses import fields
+from functools import cache
+from gc import get_referents
 import json
+from json import encoder
+from pathlib import Path
+import sys
+import sysconfig
+from types import CodeType, FunctionType, ModuleType
 
 from .api import ParsedDocument, ParsedPage
 from .decision import DecisionRecord
@@ -20,7 +27,6 @@ from .models import (
     TextStyle, VectorEvidence,
 )
 
-_DUMPS = json.dumps
 _RECORDS = (
     ParsedDocument, ParsedPage, DecisionRecord, InsuranceAnnotations,
     InsuranceSection, InsuranceSpan, PageLayout, ReadingAlternative,
@@ -28,6 +34,79 @@ _RECORDS = (
     ImageEvidence, Page, PathSegment, PatternColor, TextFragment, TextStyle,
     VectorEvidence,
 )
+_DUMPS_DEFAULTS = {
+    "skipkeys": False, "ensure_ascii": True, "check_circular": True,
+    "allow_nan": True, "cls": None, "indent": None, "separators": None,
+    "default": None, "sort_keys": False,
+}
+_CODE_FIELDS = (
+    "co_code", "co_consts", "co_names", "co_varnames", "co_freevars",
+    "co_cellvars", "co_flags", "co_argcount", "co_posonlyargcount",
+    "co_kwonlyargcount", "co_nlocals", "co_stacksize", "co_exceptiontable",
+)
+
+
+@cache
+def _stdlib_dumps() -> tuple[CodeType, tuple[str, str]] | None:
+    # Compile the interpreter's stdlib source without executing it or
+    # treating the callable installed at import time as a reference.
+    source = Path(sysconfig.get_path("stdlib")) / "json" / "__init__.py"
+    try:
+        real_source = source.resolve(strict=True)
+        module = compile(real_source.read_bytes(), str(real_source), "exec", dont_inherit=True)
+    except (OSError, SyntaxError):
+        return None
+    for code in module.co_consts:
+        if type(code) is CodeType and code.co_name == "dumps":
+            return code, (str(source), str(real_source))
+    return None
+
+
+def _same_code_value(value: object, expected: object) -> bool:
+    # A replacement function can carry a hand-built code object with
+    # arbitrary constants. Only compare exact built-in values.
+    if type(value) is not type(expected):
+        return False
+    if type(value) is tuple and type(expected) is tuple:
+        return len(value) == len(expected) and all(
+            _same_code_value(left, right) for left, right in zip(value, expected)
+        )
+    return (
+        expected is None
+        or (type(expected) is bytes or type(expected) is str or type(expected) is int)
+        and value == expected
+    )
+
+
+def _stock_json_encoder() -> bool:
+    if (sys.implementation.name != "cpython" or type(json) is not ModuleType
+            or type(encoder) is not ModuleType):
+        return False
+    namespace = vars(json)
+    dumps = namespace.get("dumps")
+    cls = namespace.get("JSONEncoder")
+    if (type(dumps) is not FunctionType or dumps.__globals__ is not namespace
+            or type(cls) is not type or cls is not vars(encoder).get("JSONEncoder")
+            or cls is not type(namespace.get("_default_encoder"))):
+        return False
+    # Read the exact function's code without an audited __code__ lookup.
+    codes = [value for value in get_referents(dumps) if type(value) is CodeType]
+    reference = _stdlib_dumps() if len(codes) == 1 else None
+    if reference is None:
+        return False
+    code = codes[0]
+    stock, filenames = reference
+    if (type(code.co_filename) is not str or code.co_filename not in filenames
+            or not all(_same_code_value(getattr(code, field), getattr(stock, field))
+                       for field in _CODE_FIELDS)):
+        return False
+    defaults = dumps.__kwdefaults__
+    return (
+        dumps.__defaults__ is None and dumps.__closure__ is None
+        and type(defaults) is dict and len(defaults) == len(_DUMPS_DEFAULTS)
+        and all(type(key) is str and key in _DUMPS_DEFAULTS
+                and value is _DUMPS_DEFAULTS[key] for key, value in defaults.items())
+    )
 
 
 def _compact_utf8(
@@ -40,8 +119,7 @@ def _compact_utf8_profile(
     document: ParsedDocument, *, rust: bool = False, indent: int | None = None,
 ) -> tuple[bytes, tuple[int, int, int] | None]:
     if (not rust or indent is not None or type(document) is not ParsedDocument
-            or json.dumps is not _DUMPS
-            or json.JSONEncoder is not type(vars(json).get("_default_encoder"))):
+            or not _stock_json_encoder()):
         return document.to_json(indent=indent).encode("utf-8"), None
     try:
         from ._native import _write_compact_json

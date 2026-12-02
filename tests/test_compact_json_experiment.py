@@ -1,5 +1,8 @@
 from dataclasses import replace
 import json
+import subprocess
+import sys
+from types import FunctionType
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
@@ -9,12 +12,17 @@ from pdfgyeol._compact_json_experiment import _compact_utf8, _compact_utf8_profi
 
 
 @pytest.fixture
-def document(tmp_path):
+def source_pdf(tmp_path):
     source = tmp_path / "utf8.pdf"
     canvas = Canvas(str(source), pagesize=(210, 230), invariant=1)
     canvas.drawString(25, 170, "Café naïf")
     canvas.save()
-    return parse_pdf(source)
+    return source
+
+
+@pytest.fixture
+def document(source_pdf):
+    return parse_pdf(source_pdf)
 
 
 def test_experiment_delegates_standard_requests(document, monkeypatch):
@@ -30,6 +38,75 @@ def test_experiment_delegates_standard_requests(document, monkeypatch):
         output, profile = _compact_utf8_profile(document, rust=rust, indent=indent)
         assert profile is None and output.endswith(b"\n")
     assert calls == [None, None, 2]
+
+
+@pytest.mark.parametrize("binding", ["dumps", "JSONEncoder"])
+@pytest.mark.parametrize("order", ["before", "after"])
+def test_experiment_encoder_replacement_in_fresh_process(source_pdf, binding, order):
+    pytest.importorskip("pdfgyeol._native")
+    subprocess.run(
+        [sys.executable, "-B", "-c", """
+import json
+import sys
+from unittest.mock import patch
+from pdfgyeol import parse_pdf
+
+path, binding, order = sys.argv[1:]
+document = parse_pdf(path)
+expected = document.to_json(indent=None).encode("utf-8")
+assert "pdfgyeol._compact_json_experiment" not in sys.modules
+sentinel = LookupError("custom encoder")
+marker = '{"custom":"☘"}'
+calls = []
+failure = False
+
+def dumps(*args, **kwargs):
+    calls.append("encode")
+    if failure:
+        raise sentinel
+    return marker
+
+class Encoder(json.JSONEncoder):
+    def encode(self, value):
+        return dumps(value)
+
+if order == "after":
+    from pdfgyeol._compact_json_experiment import _compact_utf8_profile
+with patch.object(json, binding, dumps if binding == "dumps" else Encoder):
+    if order == "before":
+        from pdfgyeol._compact_json_experiment import _compact_utf8_profile
+    assert _compact_utf8_profile(document, rust=True) == ((marker + "\\n").encode(), None)
+    assert calls == ["encode"]
+    failure = True
+    try:
+        _compact_utf8_profile(document, rust=True)
+    except LookupError as error:
+        assert error is sentinel
+    else:
+        raise AssertionError("replacement encoder did not raise")
+    assert calls == ["encode", "encode"]
+actual, profile = _compact_utf8_profile(document, rust=True)
+assert actual == expected and profile is not None
+""", str(source_pdf), binding, order],
+        check=True,
+    )
+
+
+def test_experiment_does_not_compare_user_encoder_metadata(document, monkeypatch):
+    class Metadata:
+        def __eq__(self, other):
+            pytest.fail("inspected encoder metadata with user equality")
+
+    stock = json.dumps
+    code = stock.__code__
+    replacement = FunctionType(
+        code.replace(co_consts=(Metadata(), *code.co_consts[1:])), vars(json),
+    )
+    replacement.__kwdefaults__ = stock.__kwdefaults__
+    replacement.__module__ = Metadata()
+    expected = document.to_json(indent=None).encode("utf-8")
+    monkeypatch.setattr(json, "dumps", replacement)
+    assert _compact_utf8_profile(document, rust=True) == (expected, None)
 
 
 def test_experiment_matches_real_model_and_json_edges(document):
