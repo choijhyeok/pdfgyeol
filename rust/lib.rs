@@ -251,12 +251,18 @@ impl<'data, 'py> ContentParser<'data, 'py> {
 
     fn number(&mut self) -> ParseResult<Number> {
         let start = self.pos;
-        if matches!(self.peek(), Some(b'+' | b'-')) {
+        let sign = self.peek();
+        let negative = sign == Some(b'-');
+        self.pos += usize::from(matches!(sign, Some(b'+' | b'-')));
+        let digits_start = self.pos;
+        let mut integer = 0i64;
+        while let Some(digit @ b'0'..=b'9') = self.peek() {
+            integer = integer
+                .wrapping_mul(10)
+                .wrapping_add(i64::from(digit - b'0'));
             self.pos += 1;
         }
-        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-            self.pos += 1;
-        }
+        let digits = self.pos - digits_start;
         let decimal = self.peek() == Some(b'.');
         if decimal {
             self.pos += 1;
@@ -266,6 +272,11 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         }
         if self.pos - start > 64 || self.peek().is_some_and(|byte| !delimiter(byte)) {
             return Err(ParseError::Unsupported);
+        }
+        // At most 18 digits fit without overflow. The accumulator is unused
+        // for longer integers and decimals, which retain the original parser.
+        if !decimal && (1..=18).contains(&digits) {
+            return Ok(Number::Int(if negative { -integer } else { integer }));
         }
         let text =
             str::from_utf8(&self.data[start..self.pos]).map_err(|_| ParseError::Unsupported)?;
