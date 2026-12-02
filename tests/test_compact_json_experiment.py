@@ -8,6 +8,7 @@ import pytest
 from reportlab.pdfgen.canvas import Canvas
 
 from pdfgyeol import parse_pdf
+from pdfgyeol import _compact_json_experiment as experiment
 from pdfgyeol._compact_json_experiment import _compact_utf8, _compact_utf8_profile
 
 
@@ -38,6 +39,15 @@ def test_experiment_delegates_standard_requests(document, monkeypatch):
         output, profile = _compact_utf8_profile(document, rust=rust, indent=indent)
         assert profile is None and output.endswith(b"\n")
     assert calls == [None, None, 2]
+
+
+def test_experiment_cannot_verify_stdlib_with_missing_target_config(monkeypatch):
+    def get_path(name):
+        assert name == "stdlib"
+        raise ModuleNotFoundError(name="missing_target_config")
+
+    monkeypatch.setattr(experiment.sysconfig, "get_path", get_path)
+    assert experiment._stdlib_dumps.__wrapped__() is None
 
 
 @pytest.mark.parametrize("binding", ["dumps", "JSONEncoder"])

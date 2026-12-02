@@ -50,7 +50,11 @@ _CODE_FIELDS = (
 def _stdlib_dumps() -> tuple[CodeType, tuple[str, str]] | None:
     # Compile the interpreter's stdlib source without executing it or
     # treating the callable installed at import time as a reference.
-    source = Path(sysconfig.get_path("stdlib")) / "json" / "__init__.py"
+    try:
+        stdlib = sysconfig.get_path("stdlib")
+    except ModuleNotFoundError:
+        return None
+    source = Path(stdlib) / "json" / "__init__.py"
     try:
         real_source = source.resolve(strict=True)
         module = compile(real_source.read_bytes(), str(real_source), "exec", dont_inherit=True)
