@@ -294,6 +294,95 @@ def test_dispatch_materializes_numeric_operands_at_python_handler() -> None:
     assert len(actual.calls) == 3
 
 
+@pytest.mark.parametrize("stream_size", [128, 129])
+def test_exact_short_calls_preserve_live_functions_and_operand_lifetimes(stream_size: int) -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+
+    def run(use_tuples):
+        events = []
+        error = LookupError("handler")
+        interpreter = object()
+        refs = []
+
+        class Operand:
+            def __init__(self, name):
+                self.name = name
+
+            def __del__(self):
+                events.append(("release", self.name))
+
+        def literal(name):
+            value = Operand(name)
+            refs.append(weakref.ref(value))
+            return value
+
+        def first(self, a, b):
+            assert self is interpreter
+            events.append(("first", a.name, b.name, sys.getrefcount(a), sys.getrefcount(b)))
+            operators["Fail"] = (lambda *_: pytest.fail("looked up the next handler again"), 1)
+            fail.__code__ = updated.__code__
+
+        def fail(self, c):
+            assert self is interpreter
+            events.append(("old", c.name, sys.getrefcount(c)))
+            raise error
+
+        def updated(self, c):
+            assert self is interpreter
+            events.append(("updated", c.name, sys.getrefcount(c)))
+            raise error
+
+        def never(self, d):
+            pytest.fail("ran command after the first exception")
+
+        operators = {"First": (first, 2), "Fail": (fail, 1), "Never": (never, 1)}
+        plan = native.prepare_dispatch(
+            b"/a /b First /c Fail /d Never".ljust(stream_size), literal, KWD, interpreter, operators,
+        )
+        assert plan is not None
+        supported = sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] <= (3, 14)
+        assert plan._uses_short_calls is (supported and stream_size > 128)
+        runner = plan._run_with_tuples if use_tuples else plan.run
+        try:
+            runner()
+        except LookupError as caught:
+            assert caught is error
+        else:
+            pytest.fail("lost the original exception")
+        assert [ref() is not None for ref in refs] == [False, False, True, False]
+        assert [event[0] for event in events] == ["first", "release", "release", "updated", "release"]
+        assert len(plan) == 0
+        runner()
+        error.__traceback__ = None
+        return events
+
+    assert run(False) == run(True)
+
+
+def test_exact_dispatch_keeps_tuples_for_nonfunction_callables() -> None:
+    native = pytest.importorskip("pdfgyeol._native")
+    calls = []
+    receiver = object()
+
+    class Callable:
+        def __call__(self, self_arg, value):
+            assert self_arg is receiver
+            calls.append(value)
+
+    plan = native.prepare_dispatch(b"7 Custom".ljust(129), LIT, KWD, receiver, {"Custom": (Callable(), 1)})
+    assert plan is not None and not plan._uses_short_calls
+    plan.run()
+    assert calls == [7]
+
+    def long(self_arg, a, b, c, d, e):
+        assert self_arg is receiver
+        calls.append((a, b, c, d, e))
+
+    plan = native.prepare_dispatch(b"1 2 3 4 5 Long".ljust(129), LIT, KWD, receiver, {"Long": (long, 5)})
+    assert plan is not None and not plan._uses_short_calls
+    plan.run()
+    assert calls == [7, (1, 2, 3, 4, 5)]
+
 @pytest.mark.parametrize("number", [
     b"9223372036854775808", b"-9223372036854775809", b"0." + b"1" * 63, b"1e2", b"1.2.3",
 ], ids=["positive-overflow", "negative-overflow", "over-width", "exponent", "second-period"])
