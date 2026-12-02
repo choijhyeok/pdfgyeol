@@ -74,8 +74,14 @@ def _stdlib_dumps() -> tuple[CodeType, tuple[str, str]] | None:
     except ModuleNotFoundError as error:
         if type(error) is ModuleNotFoundError:
             missing = error.name
-            if type(missing) is str and (missing == override or missing.startswith("_sysconfigdata")):
-                _missing_target_config = get_path, override, missing
+            if type(missing) is str:
+                target = override
+                if target is None and missing.startswith("_sysconfigdata"):
+                    target = missing
+                if missing and target is not None and (target == missing or target.startswith(missing + ".")):
+                    # A dotted target can fail while importing a parent.
+                    # Loading only that parent does not restore the target.
+                    _missing_target_config = get_path, override, target
         # functools.cache records return values only. Other reference
         # failures keep their existing cache behavior below.
         raise _UnavailableStdlibConfig from error

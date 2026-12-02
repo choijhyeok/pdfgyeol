@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-from types import FunctionType, SimpleNamespace
+from types import FunctionType, ModuleType, SimpleNamespace
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
@@ -43,33 +43,51 @@ def test_experiment_delegates_standard_requests(document, monkeypatch):
     assert calls == [None, None, 2]
 
 
-def test_experiment_retries_stdlib_after_target_config_is_restored(document, monkeypatch):
+@pytest.mark.parametrize(
+    ("target", "missing", "remembered"),
+    [
+        ("missing_target_config", "missing_target_config", True),
+        ("missing_target_config.settings", "missing_target_config", True),
+        ("missing_target_config.platform.settings", "missing_target_config", True),
+        ("missing_target_config.platform.settings", "missing_target_config.platform", True),
+        ("missing_target_config.settings", "missing_target", False),
+        ("missing_target_config.settings", "unrelated_dependency", False),
+        ("missing_target_config.settings", "_sysconfigdata_unrelated", False),
+    ],
+)
+def test_experiment_retries_stdlib_after_target_config_is_restored(
+    document, monkeypatch, target, missing, remembered,
+):
     pytest.importorskip("pdfgyeol._native")
     stock_get_path = experiment.sysconfig.get_path
     expected = document.to_json(indent=None).encode("utf-8")
     setting = "_PYTHON_SYSCONFIGDATA_NAME"
-    target = "missing_target_config"
     lookups = []
 
     def get_path(name):
         lookups.append(name)
-        if os.environ.get(setting) == target:
-            raise ModuleNotFoundError(name=target)
+        if os.environ.get(setting) == target and target not in sys.modules:
+            raise ModuleNotFoundError(name=missing)
         return stock_get_path(name)
 
     monkeypatch.setattr(experiment, "_stdlib_dumps", cache(experiment._stdlib_dumps.__wrapped__))
     monkeypatch.setattr(experiment, "_missing_target_config", None)
     monkeypatch.setattr(experiment, "sysconfig", SimpleNamespace(get_path=get_path))
     monkeypatch.setenv(setting, target)
-    for _ in range(2):
-        assert _compact_utf8_profile(document, rust=True) == (expected, None)
-    assert lookups == ["stdlib"]
+    assert _compact_utf8_profile(document, rust=True) == (expected, None)
+    if remembered and missing != target:
+        monkeypatch.setitem(sys.modules, missing, ModuleType(missing))
+    assert _compact_utf8_profile(document, rust=True) == (expected, None)
+    assert lookups == ["stdlib"] * (1 if remembered else 2)
 
-    monkeypatch.delenv(setting)
+    if remembered and missing != target:
+        monkeypatch.setitem(sys.modules, target, ModuleType(target))
+    else:
+        monkeypatch.delenv(setting)
     for _ in range(2):
         actual, profile = _compact_utf8_profile(document, rust=True)
         assert actual == expected and profile is not None
-    assert lookups == ["stdlib", "stdlib"]
+    assert lookups == ["stdlib"] * (2 if remembered else 3)
 
 
 @pytest.mark.parametrize("binding", ["dumps", "JSONEncoder"])
