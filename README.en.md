@@ -10,6 +10,8 @@
 
 pdfgyeol (PDF결) is a Python tool that uses character positions to distinguish headings, text columns, and tables. Get text in reading order or export UTF-8 JSON with source character coordinates and table cells. Once installed, default parsing runs locally without an API key or network access.
 
+With the Rust extension installed, existing `parse_pdf()` and CLI calls use Rust for supported source extraction, layout and table detection, and recurring-margin detection in insurance policies. The Python API also offers an optional Rust encoder for compact JSON.
+
 ## Features
 
 - **Reading order.** Reconstruct the order from headings and column layout. Extracted text retains references to the source characters and their coordinates.
@@ -32,19 +34,26 @@ The parser uses characters and their coordinates to identify columns and tables 
 
 pdfgyeol and PyMuPDF got all 60 phrase pairs right in the public health handout, tax form, and research paper. All three parsers missed the 20 phrase pairs embedded in images. pdfgyeol recovered all 51 number-and-item-name pairs in an insurance policy table. It skipped the train timetable because the page exceeded the default line-segment limit. Raising that limit to 1,600 recovered all 12 benchmark cells on the same page. [Sources and reproduction steps for five non-insurance domains (Korean)](docs/benchmarks-general.md) · [Results by anonymized insurer and processing times (Korean)](docs/benchmarks-insurance.md)
 
+### Processing time before and after the Rust changes
+
+On the same PDFs, CPU time for parsing and generating compact UTF-8 JSON dropped **21–40% on the default path** and **38–62% with Rust JSON selected**, compared with `main` before the merge.
+
+| Input | Before merge | Current default | Current with Rust JSON |
+| --- | ---: | ---: | ---: |
+| 15 pages | 0.92 s | 0.73 s (−21%) | 0.57 s (−38%) |
+| 48 pages | 1.60 s | 1.07 s (−33%) | 0.77 s (−52%) |
+| 268 pages (total across 4 PDFs) | 9.91 s | 6.14 s (−38%) | 4.47 s (−55%) |
+| 1,057 pages | 56.76 s | 34.29 s (−40%) | 21.47 s (−62%) |
+
+Both commits were installed from wheels with the Rust extension on macOS arm64 and CPython 3.12.11. The table shows mean CPU time across two runs with reversed execution order. For the 1,057-page input, elapsed time went from 59.09 s to 36.23 s on the default path and to 21.53 s with Rust JSON. All three paths produced byte-identical JSON on every PDF tested. [Pre-merge commit](https://github.com/choijhyeok/pdfgyeol/commit/7bc3f4f70ada61317de815794c41f04a34e5b3b1) · [Post-merge commit](https://github.com/choijhyeok/pdfgyeol/commit/b98408085d61c6a5fedc359787fbb86b6ee8e3f1)
+
 ## Installation
 
-**Python 3.11 or later** is required. Clone the repository from GitHub.
+**Python 3.11 or later** is required. The examples below use the source from GitHub's `main` branch.
 
 ```sh
 git clone https://github.com/choijhyeok/pdfgyeol.git
 cd pdfgyeol
-```
-
-To try the integration PR before it merges, switch to this branch before installing. After the merge, install directly from the default `main` branch.
-
-```sh
-git switch choijhyeok/feature/pdfgyeol-v1
 ```
 
 From the repository root, create a virtual environment and install the package. The activation command below is for macOS and Linux. In Windows PowerShell, run `.venv\Scripts\Activate.ps1`.
@@ -57,7 +66,13 @@ python -m pip install .
 
 On Windows, you can create the virtual environment with `py -3 -m venv .venv`. Installation requires access to download build and runtime dependencies.
 
-The default source install uses Python. To build the optional accelerator with Rust and Cargo on CPython, run `PDFGYEOL_BUILD_RUST=1 python -m pip install .`. In PowerShell, set `$env:PDFGYEOL_BUILD_RUST = '1'` before running the installation command. Compatible native wheels install without Rust.
+The default source install uses Python. On CPython with Rust and Cargo available, build the accelerator with the following command.
+
+```sh
+PDFGYEOL_BUILD_RUST=1 python -m pip install .
+```
+
+In PowerShell, set `$env:PDFGYEOL_BUILD_RUST = '1'` before installing. Compatible native wheels install without Rust.
 
 ## Quick start
 
@@ -113,7 +128,16 @@ East
 
 Use `document.to_dict()` or `document.to_json()` to get the same structure as the CLI output. Find region order in `pages[].layout.reading_order`. Follow references from regions to lines to look up source characters and coordinates in `pages[].source.fragments`. [API and JSON structure (Korean)](docs/api-cli.md#구조와-읽기-순서)
 
-Use `pdfgyeol.to_compact_json_bytes(document)` for compact UTF-8 bytes. It uses the Python encoder by default. Pass `rust=True` to request the optional native writer for unmodified parse results. [Return value and supported inputs (Korean)](docs/api-cli.md#compact-utf-8-바이트)
+### Select Rust JSON in Python
+
+```python
+from pdfgyeol import parse_pdf, to_compact_json_bytes
+
+document = parse_pdf("riverside-notes.pdf")
+data = to_compact_json_bytes(document, rust=True)
+```
+
+`data` contains compact UTF-8 `bytes` with a final newline. This option supports unmodified `parse_pdf()` results. Omitting `rust=True` or running without the Rust extension uses the Python encoder. Use `document.to_json()` for an indented string or `--output` to write a file from the CLI. [Return value and supported inputs (Korean)](docs/api-cli.md#compact-utf-8-바이트)
 
 ## Optional Decision scoring
 

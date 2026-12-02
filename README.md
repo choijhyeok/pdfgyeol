@@ -10,6 +10,8 @@
 
 PDF결(`pdfgyeol`)은 Python API와 CLI로 사용할 수 있습니다. 읽기 순서에 맞춘 텍스트와 글자 좌표·표 셀을 담은 UTF-8 JSON을 제공합니다. 설치 후 기본 파싱은 오프라인에서 실행됩니다.
 
+Rust 확장이 설치된 환경에서는 기존 `parse_pdf()` 호출과 CLI가 지원되는 원문 추출, 레이아웃·표 판정, 보험 약관의 반복 여백 분류에 Rust를 사용합니다. Compact JSON 인코더는 Python API에서 선택할 수 있습니다.
+
 ## 주요 기능
 
 - **읽기 순서**를 페이지의 제목과 단 배치에서 추론합니다. 텍스트와 그 근거가 된 원문 글자·좌표를 함께 제공합니다.
@@ -32,19 +34,26 @@ PDF결(`pdfgyeol`)은 Python API와 CLI로 사용할 수 있습니다. 읽기 �
 
 보건 안내문·세무 양식·논문의 텍스트에서는 PDF결과 PyMuPDF가 60쌍을 모두 맞혔습니다. 그림 속 본문 20쌍은 세 파서 모두 읽지 못했습니다. PDF결은 약관 표의 번호·항목명 51쌍을 복원했습니다. 열차 시간표는 선분 수가 기본 상한을 초과해 건너뛰었고, 같은 페이지에서 상한을 1,600으로 올리자 12개 셀을 모두 복원했습니다. [비보험 5개 분야의 자료와 재현 방법](docs/benchmarks-general.md) · [가명 처리한 보험사별 결과와 처리 시간](docs/benchmarks-insurance.md)
 
+### Rust 이식 전후 처리 시간
+
+같은 PDF의 파싱부터 compact UTF-8 JSON 생성까지, 병합 전 `main` 대비 **기본 경로의 CPU 시간은 21~40%**, **Rust JSON을 선택하면 38~62%** 줄었습니다.
+
+| 입력 | 병합 전 | 현재 기본 | 현재 + Rust JSON |
+| --- | ---: | ---: | ---: |
+| 15쪽 | 0.92초 | 0.73초 (−21%) | 0.57초 (−38%) |
+| 48쪽 | 1.60초 | 1.07초 (−33%) | 0.77초 (−52%) |
+| 268쪽 (PDF 4개 합계) | 9.91초 | 6.14초 (−38%) | 4.47초 (−55%) |
+| 1,057쪽 | 56.76초 | 34.29초 (−40%) | 21.47초 (−62%) |
+
+macOS arm64와 CPython 3.12.11에서 두 커밋 모두 Rust 확장을 포함한 휠로 설치했습니다. 실행 순서를 뒤집어 두 번 잰 CPU 시간의 평균입니다. 1,057쪽의 실제 경과 시간은 59.09초 → 36.23초 → 21.53초였습니다. 비교한 모든 PDF에서 세 경로의 JSON 출력이 바이트 단위로 일치했습니다. [병합 전 기준 커밋](https://github.com/choijhyeok/pdfgyeol/commit/7bc3f4f70ada61317de815794c41f04a34e5b3b1) · [병합 후 기준 커밋](https://github.com/choijhyeok/pdfgyeol/commit/b98408085d61c6a5fedc359787fbb86b6ee8e3f1)
+
 ## 설치
 
-**Python 3.11 이상**이 필요합니다. GitHub에서 저장소를 복제합니다.
+**Python 3.11 이상**이 필요합니다. 아래 예제는 GitHub의 `main` 소스 기준입니다.
 
 ```sh
 git clone https://github.com/choijhyeok/pdfgyeol.git
 cd pdfgyeol
-```
-
-통합 PR을 병합 전에 시험하려면 설치 전에 아래 브랜치로 전환합니다. 병합 뒤에는 기본 브랜치인 `main`에서 바로 설치합니다.
-
-```sh
-git switch choijhyeok/feature/pdfgyeol-v1
 ```
 
 저장소 루트에서 가상 환경을 만든 뒤 설치합니다. 다음 활성화 명령은 macOS/Linux 기준입니다. Windows PowerShell에서는 `.venv\Scripts\Activate.ps1`을 실행합니다.
@@ -57,7 +66,13 @@ python -m pip install .
 
 Windows에서 가상 환경을 만들 때는 `py -3 -m venv .venv`를 사용할 수 있습니다. 설치에는 빌드·실행 의존성을 내려받을 수 있는 환경이 필요합니다.
 
-기본 소스 설치는 Rust 없이 동작합니다. Rust와 Cargo가 있는 CPython 환경에서 선택 가속 모듈을 빌드하려면 `PDFGYEOL_BUILD_RUST=1 python -m pip install .`을 실행합니다. Windows PowerShell에서는 설치 명령을 실행하기 전에 `$env:PDFGYEOL_BUILD_RUST = '1'`을 설정합니다. 호환되는 네이티브 wheel은 Rust 없이 설치할 수 있습니다.
+기본 소스 설치는 Python 경로를 사용합니다. Rust와 Cargo가 있는 CPython 환경에서는 아래 명령으로 가속 모듈을 포함해 빌드합니다.
+
+```sh
+PDFGYEOL_BUILD_RUST=1 python -m pip install .
+```
+
+Windows PowerShell에서는 설치 전에 `$env:PDFGYEOL_BUILD_RUST = '1'`을 설정합니다. 호환되는 네이티브 휠은 Rust 없이 설치할 수 있습니다.
 
 ## 빠른 시작
 
@@ -113,7 +128,16 @@ East
 
 `document.to_dict()`와 `document.to_json()`으로 CLI와 같은 구조를 얻을 수 있습니다. 영역 순서는 `pages[].layout.reading_order`에 있고, 영역·줄에서 `pages[].source.fragments`의 원문 글자와 좌표를 참조할 수 있습니다. [API와 JSON 문서](docs/api-cli.md#구조와-읽기-순서)
 
-compact UTF-8 바이트가 필요하면 `pdfgyeol.to_compact_json_bytes(document)`를 사용하세요. 기본값은 Python 인코더입니다. 수정하지 않은 파싱 결과에는 `rust=True`로 선택 가속기를 요청할 수 있습니다. [반환값과 지원 범위](docs/api-cli.md#compact-utf-8-바이트)
+### Python에서 Rust JSON 선택하기
+
+```python
+from pdfgyeol import parse_pdf, to_compact_json_bytes
+
+document = parse_pdf("riverside-notes.pdf")
+data = to_compact_json_bytes(document, rust=True)
+```
+
+`data`는 마지막 줄바꿈을 포함한 compact UTF-8 `bytes`입니다. 이 선택은 `parse_pdf()`의 결과를 그대로 전달할 때 지원됩니다. `rust=True`를 생략하거나 Rust 확장이 설치되지 않은 환경에서는 Python 인코더를 사용합니다. 들여쓰기와 문자열 반환에는 `document.to_json()`, 명령줄의 파일 출력에는 `--output`을 사용하세요. [반환값과 지원 범위](docs/api-cli.md#compact-utf-8-바이트)
 
 ## 선택 기능 Decision
 
