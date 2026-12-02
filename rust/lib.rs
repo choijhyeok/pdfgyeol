@@ -1,9 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap};
+use std::ffi::CStr;
 use std::str;
 
+use pyo3::class::gc::{PyTraverseError, PyVisit};
+use pyo3::exceptions::PyIndexError;
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTuple};
 
 mod glyphs;
 mod gutter;
@@ -390,16 +394,23 @@ impl<'data, 'py> ContentParser<'data, 'py> {
         }
     }
 
-    fn parse(mut self) -> ParseResult<Bound<'py, PyList>> {
-        let ops = PyList::empty(self.py);
+    fn parse<Output>(
+        mut self,
+        mut output: Output,
+        mut emit: impl FnMut(
+            &mut Output,
+            Bound<'py, PyList>,
+            Option<&Bound<'py, PyString>>,
+        ) -> PyResult<()>,
+    ) -> ParseResult<Output> {
         let mut args = PyList::empty(self.py);
         loop {
             self.skip_space();
             if self.pos == self.data.len() {
                 if !args.is_empty() {
-                    ops.append((args, self.py.None()))?;
+                    emit(&mut output, args, None)?;
                 }
-                return Ok(ops);
+                return Ok(output);
             }
             match self.token(0)? {
                 Token::Operand(value) => args.append(value)?,
@@ -408,7 +419,7 @@ impl<'data, 'py> ContentParser<'data, 'py> {
                     let operator = self.operators.entry(word).or_insert_with(|| {
                         PyString::new(self.py, str::from_utf8(word).expect("ASCII keyword"))
                     });
-                    ops.append((args, &*operator))?;
+                    emit(&mut output, args, Some(operator))?;
                     args = PyList::empty(self.py);
                 }
             }
@@ -472,8 +483,255 @@ fn parse_content<'py>(
     if data.len() > MAX_STREAM_BYTES {
         return Ok(None);
     }
-    match ContentParser::new(py, data, literal, keyword).parse() {
+    match ContentParser::new(py, data, literal, keyword)
+        .parse(PyList::empty(py), |ops, args, name| {
+            ops.append((args, name))
+        }) {
         Ok(ops) => Ok(Some(ops)),
+        Err(ParseError::Unsupported) => Ok(None),
+        Err(ParseError::Python(error)) => Err(error),
+    }
+}
+
+fn sys_binding<'py>(py: Python<'py>, name: &CStr) -> Option<Bound<'py, PyAny>> {
+    // PySys_GetObject reads the current interpreter's sys dictionary directly.
+    unsafe { Bound::from_borrowed_ptr_or_opt(py, ffi::PySys_GetObject(name.as_ptr())) }
+}
+
+fn stock_sys_method<'py>(
+    owner: &Bound<'py, PyModule>,
+    name: &str,
+) -> Option<Bound<'py, PyCFunction>> {
+    let method = owner
+        .dict()
+        .get_item(name)
+        .ok()??
+        .cast_into_exact::<PyCFunction>()
+        .ok()?;
+    // Exact builtin functions expose a read-only name and receiver.
+    let method_name = method.getattr("__name__").ok()?;
+    if unsafe { ffi::PyCFunction_GetSelf(method.as_ptr()) } != owner.as_ptr()
+        || method_name.cast_exact::<PyString>().ok()?.to_str().ok()? != name
+    {
+        return None;
+    }
+    Some(method)
+}
+
+#[pyclass(frozen, module = "pdfgyeol._native")]
+struct ContentCursorAdmission {
+    monitoring: bool,
+}
+
+impl ContentCursorAdmission {
+    fn supported(py: Python<'_>) -> Option<Self> {
+        let version = py.version_info();
+        if version.major != 3 || !(11..=14).contains(&version.minor) {
+            return None;
+        }
+        let implementation = sys_binding(py, c"implementation")?;
+        let ty = implementation.get_type();
+        // Avoid invoking attribute hooks on a replaced implementation object.
+        if unsafe { ffi::PyType_GetFlags(ty.as_type_ptr()) } & ffi::Py_TPFLAGS_HEAPTYPE != 0
+            || ty.name().ok()?.to_str().ok()? != "SimpleNamespace"
+            || implementation
+                .getattr("name")
+                .ok()?
+                .cast_exact::<PyString>()
+                .ok()?
+                .to_str()
+                .ok()?
+                != "cpython"
+        {
+            return None;
+        }
+        Some(Self {
+            monitoring: version.minor >= 12,
+        })
+    }
+
+    fn unobserved(&self, py: Python<'_>) -> Option<bool> {
+        let modules = sys_binding(py, c"modules")?
+            .cast_into_exact::<PyDict>()
+            .ok()?;
+        let sys = modules
+            .get_item("sys")
+            .ok()??
+            .cast_into_exact::<PyModule>()
+            .ok()?;
+        for (key, name) in [(c"getprofile", "getprofile"), (c"gettrace", "gettrace")] {
+            let getter = stock_sys_method(&sys, name)?;
+            if !getter.is(sys_binding(py, key)?) || !getter.call0().ok()?.is_none() {
+                return Some(false);
+            }
+        }
+        if self.monitoring {
+            let monitor = sys_binding(py, c"monitoring")?
+                .cast_into_exact::<PyModule>()
+                .ok()?;
+            if monitor.name().ok()?.to_str().ok()? != "sys.monitoring" {
+                return None;
+            }
+            let get_tool = stock_sys_method(&monitor, "get_tool")?;
+            for tool in 0..6 {
+                if !get_tool.call1((tool,)).ok()?.is_none() {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+}
+
+#[pymethods]
+impl ContentCursorAdmission {
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        // A truth slot uses the C API, without introducing a Python CALL/c_call.
+        self.unobserved(py).unwrap_or(false)
+    }
+}
+
+struct ContentCommand {
+    // Drop each record's fields in the order used by a Python (args, name) tuple.
+    name: Option<Py<PyString>>,
+    operands: Py<PyList>,
+}
+
+impl ContentCommand {
+    fn view(&self, py: Python<'_>) -> (Py<PyList>, Option<Py<PyString>>) {
+        (
+            self.operands.clone_ref(py),
+            self.name.as_ref().map(|name| name.clone_ref(py)),
+        )
+    }
+}
+
+#[derive(Default)]
+#[pyclass(module = "pdfgyeol._native")]
+struct ContentBatches {
+    commands: Vec<ContentCommand>,
+}
+
+impl Drop for ContentBatches {
+    fn drop(&mut self) {
+        self.clear_commands();
+    }
+}
+
+impl ContentBatches {
+    fn clear_commands(&mut self) {
+        // The previous eager Python list releases its records in reverse order.
+        while self.commands.pop().is_some() {}
+    }
+}
+
+#[pymethods]
+impl ContentBatches {
+    fn __len__(&self) -> usize {
+        self.commands.len()
+    }
+
+    fn __getitem__(
+        &self,
+        py: Python<'_>,
+        index: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyList>, Option<Py<PyString>>)> {
+        // Use the same integer protocol and overflow error as a Python list.
+        let index = unsafe { ffi::PyNumber_AsSsize_t(index.as_ptr(), ffi::PyExc_IndexError) };
+        if index == -1 && PyErr::occurred(py) {
+            return Err(PyErr::fetch(py));
+        }
+        let offset = if index < 0 {
+            self.commands.len().checked_sub(index.unsigned_abs())
+        } else {
+            Some(index as usize)
+        };
+        offset
+            .and_then(|offset| self.commands.get(offset))
+            .map(|command| command.view(py))
+            .ok_or_else(|| PyIndexError::new_err("content batch index out of range"))
+    }
+
+    fn __iter__(batches: PyRef<'_, Self>) -> ContentCursor {
+        ContentCursor {
+            batches: Some(batches.into()),
+            position: 0,
+        }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for command in &self.commands {
+            visit.call(&command.operands)?;
+            visit.call(&command.name)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.clear_commands();
+    }
+}
+
+#[pyclass(module = "pdfgyeol._native")]
+struct ContentCursor {
+    batches: Option<Py<ContentBatches>>,
+    position: usize,
+}
+
+#[pymethods]
+impl ContentCursor {
+    fn __iter__(cursor: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        cursor
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> Option<(Py<PyList>, Option<Py<PyString>>)> {
+        let next = self
+            .batches
+            .as_ref()?
+            .borrow(py)
+            .commands
+            .get(self.position)
+            .map(|command| command.view(py));
+        if next.is_some() {
+            self.position += 1;
+        } else {
+            // An exhausted iterator releases its storage just like list_iterator.
+            self.batches = None;
+        }
+        next
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.batches)
+    }
+
+    fn __clear__(&mut self) {
+        self.batches = None;
+    }
+}
+
+/// Fully lex a stream before its Python interpreter executes any command.
+#[pyfunction]
+fn prepare_content(
+    py: Python<'_>,
+    data: &[u8],
+    literal: &Bound<'_, PyAny>,
+    keyword: &Bound<'_, PyAny>,
+) -> PyResult<Option<ContentBatches>> {
+    if data.len() > MAX_STREAM_BYTES {
+        return Ok(None);
+    }
+    match ContentParser::new(py, data, literal, keyword).parse(
+        ContentBatches::default(),
+        |batches, operands, name| {
+            batches.commands.push(ContentCommand {
+                name: name.cloned().map(Bound::unbind),
+                operands: operands.unbind(),
+            });
+            Ok(())
+        },
+    ) {
+        Ok(batches) => Ok(Some(batches)),
         Err(ParseError::Unsupported) => Ok(None),
         Err(ParseError::Python(error)) => Err(error),
     }
@@ -550,7 +808,15 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<line_groups::LinePage>()?;
     module.add_function(wrap_pyfunction!(line_groups::prepare_line_page, module)?)?;
     module.add_class::<ContentDispatch>()?;
+    module.add_class::<ContentBatches>()?;
+    module.add_class::<ContentCursor>()?;
+    module.add(
+        "_content_cursor_unobserved",
+        ContentCursorAdmission::supported(module.py()),
+    )?;
     module.add_function(wrap_pyfunction!(parse_content, module)?)?;
+    module.add("_content_list_parser", module.getattr("parse_content")?)?;
+    module.add_function(wrap_pyfunction!(prepare_content, module)?)?;
     module.add_function(wrap_pyfunction!(prepare_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(text::horizontal_glyphs, module)?)?;
     module.add_function(wrap_pyfunction!(text::identity_cached_glyphs, module)?)?;

@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterator
 from types import CodeType, FunctionType
-from typing import Any
+from typing import Any, SupportsIndex
 from pdfminer.layout import LTChar, LTItem, LTLine
 from .layout import _Item
 from .models import BBox, PathSegment, PatternColor, TextFragment, TextStyle, VectorEvidence
@@ -34,6 +34,23 @@ def parse_content(
     literal: Callable[[str | bytes], Any],
     keyword: Callable[[bytes], Any],
 ) -> list[tuple[list[Any], str | None]] | None: ...
+
+_content_list_parser = parse_content
+
+class ContentCursor:
+    def __iter__(self) -> ContentCursor: ...
+    def __next__(self) -> tuple[list[Any], str | None]: ...
+
+class ContentBatches:
+    def __iter__(self) -> ContentCursor: ...
+    def __len__(self) -> int: ...
+    def __getitem__(self, index: SupportsIndex, /) -> tuple[list[Any], str | None]: ...
+
+_content_cursor_unobserved: object
+
+def prepare_content(
+    data: bytes, literal: Callable[[str | bytes], Any], keyword: Callable[[bytes], Any],
+) -> ContentBatches | None: ...
 
 class ContentDispatch:
     def __len__(self) -> int: ...
