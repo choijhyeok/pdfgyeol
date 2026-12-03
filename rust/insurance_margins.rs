@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyModule, PySet, PyString};
 
+use crate::insurance_headings::{insurance_heading_prefixes, insurance_table_owners};
+use crate::insurance_structure::{insurance_outline, insurance_statutes};
 use crate::{stock_sys_method, sys_binding};
 
 pub(crate) fn connect(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -13,9 +15,25 @@ pub(crate) fn connect(module: &Bound<'_, PyModule>) -> PyResult<()> {
     if let Some(insurance) = loaded_module(module.py(), "pdfgyeol.insurance") {
         let unobserved = module.getattr("_content_cursor_unobserved")?;
         let fold = wrap_pyfunction!(repeated_margins, module)?;
+        let headings = wrap_pyfunction!(insurance_heading_prefixes, module)?;
+        let tables = wrap_pyfunction!(insurance_table_owners, module)?;
+        let statutes = wrap_pyfunction!(insurance_statutes, module)?;
+        let outline = wrap_pyfunction!(insurance_outline, module)?;
         insurance
             .dict()
-            .set_item("_native_margins", (unobserved, fold))?;
+            .set_item("_native_margins", (&unobserved, fold))?;
+        insurance
+            .dict()
+            .set_item("_native_heading_prefixes", (&unobserved, headings))?;
+        insurance
+            .dict()
+            .set_item("_native_table_owners", (&unobserved, tables))?;
+        insurance
+            .dict()
+            .set_item("_native_statutes", (&unobserved, statutes))?;
+        insurance
+            .dict()
+            .set_item("_native_outline", (&unobserved, outline))?;
     }
     Ok(())
 }

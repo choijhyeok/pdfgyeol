@@ -8,7 +8,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
-from pdfgyeol import DecisionConfig, cli, decision, insurance, parse_pdf
+from pdfgyeol import DecisionConfig, cli, decision, insurance, parse_pdf, to_compact_json_bytes
 from pdfgyeol.insurance import annotate_insurance
 
 _FONT = "HYSMyeongJo-Medium"  # Predefined PDF CID font. No external font fixture.
@@ -43,7 +43,7 @@ def _references(document):
     rider_ids: set[str] = set()
     heading_positions = []
     for section in document.insurance.sections:
-        (key,) = section.heading.line_ids
+        key = section.heading.line_ids[0]
         heading_positions.append(order[key])
         if section.rider_heading_line_id:
             assert section.kind == "article"
@@ -51,7 +51,7 @@ def _references(document):
         if section.kind == "rider":
             rider_ids.add(key)
         body = []
-        last_position = order[key]
+        last_position = order[section.heading.line_ids[-1]]
         for span in (section.heading, *section.spans):
             assert span.line_ids and not seen.intersection(span.line_ids)
             seen.update(span.line_ids)
@@ -61,7 +61,8 @@ def _references(document):
                     assert order[line_id] > last_position
                     last_position = order[line_id]
                     body.append(text[line_id])
-        sections.append((section.kind, text[key], text.get(section.rider_heading_line_id), tuple(body)))
+        heading = " ".join(text[line_id] for line_id in section.heading.line_ids)
+        sections.append((section.kind, heading, text.get(section.rider_heading_line_id), tuple(body)))
     assert heading_positions == sorted(heading_positions)
     return sections
 
@@ -214,6 +215,77 @@ def test_profile_recognizes_bracket_styles_and_inline_body_on_source_lines(tmp_p
     ]
 
 
+@pytest.mark.parametrize("title", [
+    ("제2조 기록의 확인",),
+    ("2. (기록의 확인)",),
+    ("제2조(기록의", "확인)"),
+])
+def test_recovers_alternative_article_titles_without_stealing_body(tmp_path, monkeypatch, title):
+    path = tmp_path / "alternate-title.pdf"
+    canvas = _pdf(path)
+    _put(canvas, 750, "가상기록 보통약관", size=16)
+    _put(canvas, 716, "제1조(보험계약의 기록)", size=12)
+    _put(canvas, 700, "보험계약 정보를 작성합니다.", x=50)
+    _put(canvas, 682, "제2조 에 따라 기록을 확인합니다.", x=65)
+    _put(canvas, 644, "2. (본문 목록)", x=70, size=12)
+    for index, text in enumerate(title):
+        _put(canvas, 599 - 14 * index, text, size=12)
+    _put(canvas, 565, "해당 기록을 확인합니다.", x=50)
+    canvas.save()
+
+    document = parse_pdf(path, insurance=True, decision_config=DecisionConfig(enabled=False))
+    expected = [
+        ("article", "제1조(보험계약의 기록)", None, (
+            "보험계약 정보를 작성합니다.", "제2조 에 따라 기록을 확인합니다.", "2. (본문 목록)",
+        )),
+        ("article", " ".join(title), None, ("해당 기록을 확인합니다.",)),
+    ]
+    assert _references(document) == expected
+    assert document.insurance is not None
+    assert len(document.insurance.sections[-1].heading.line_ids) == len(title)
+
+    native = insurance._native_heading_prefixes
+    if native is not None:
+        texts = [value for page in document.pages for _, value in page._ordered_lines()]
+        assert native[1](texts) == insurance._python_heading_prefixes(texts)
+    monkeypatch.setattr(insurance, "_native_heading_prefixes", None)
+    fallback = parse_pdf(path, insurance=True, decision_config=DecisionConfig(enabled=False))
+    assert fallback.to_json(indent=None) == document.to_json(indent=None)
+
+
+def test_numbered_article_run_requires_a_confirming_heading(tmp_path):
+    path = tmp_path / "numbered-titles.pdf"
+    canvas = _pdf(path)
+    _put(canvas, 750, "가상기록 보통약관", size=16)
+    _put(canvas, 714, "1. (보험계약의 기록)", size=12)
+    _put(canvas, 698, "보험계약 정보를 작성합니다.", x=52)
+    _put(canvas, 650, "2. (기록의 확인)", size=12)
+    _put(canvas, 632, "해당 기록을 확인합니다.", x=52)
+    _put(canvas, 590, "4. (별도 목록)", size=12)
+    canvas.save()
+
+    sections = _references(parse_pdf(path, insurance=True))
+    assert sections == [
+        ("article", "1. (보험계약의 기록)", None, ("보험계약 정보를 작성합니다.",)),
+        ("article", "2. (기록의 확인)", None, ("해당 기록을 확인합니다.", "4. (별도 목록)")),
+    ]
+
+
+def test_heading_prefixes_match_on_numeric_and_whitespace_boundaries():
+    texts = [
+        "제0000조(제목)", "제0000조 제목", "제 9999 조 의 9999 [제목]",
+        "제10000조(제목)", "제2조의 10000 (제목)", "0. (제목)", "10000. (제목)",
+        "제\x1c2조\u00a0제목", "2.\u3000(제목)", "제1편\n제목", "제1장 제목\n본문",
+        "제1절 ", "제1관", "【가상 규정】", "【가상\n규정】", "【" + "가" * 71 + "법】",
+    ]
+    expected = [(0, 0, 0, 3, 6), (2, 9999, 9999, 3, 16), (7, 2, 0, 1, 5), (8, 2, 0, 2, 3),
+                (9, 1, 0, 4, 0), (12, 1, 0, 7, 0), (13, 0, 0, 8, 0)]
+    assert insurance._python_heading_prefixes(texts) == expected
+    native = insurance._native_heading_prefixes
+    if native is not None:
+        assert native[1](texts) == expected
+
+
 def test_numbered_rider_survives_child_chapter_and_late_example(tmp_path):
     path = tmp_path / "rider.pdf"
     canvas = _pdf(path)
@@ -269,6 +341,159 @@ def test_statutory_excerpt_and_appendix_are_separate_from_articles(tmp_path):
     ]
 
 
+def test_outline_tracks_parent_headings_across_pages_and_resets_lower_levels(tmp_path, monkeypatch):
+    path = tmp_path / "outline.pdf"
+    canvas = _pdf(path)
+    for y, title in [(750, "제1편 보험계약"), (700, "제1장 계약의 성립"),
+                     (650, "제1절 계약 절차"), (600, "제1관 청약")]:
+        _put(canvas, y, title, size=16)
+    _put(canvas, 555, "제1조(보험계약의 청약)", size=14)
+    _put(canvas, 530, "보험계약의 청약을 확인합니다.")
+    canvas.showPage()
+    _put(canvas, 750, "제2장 계약의 변경", size=16)
+    _put(canvas, 690, "제1조(보험계약의 변경)", size=14)
+    _put(canvas, 662, "보험계약의 변경 사항을 확인합니다.")
+    canvas.save()
+
+    document = parse_pdf(path, insurance=True)
+    annotations = document.insurance
+    assert annotations is not None
+    outline = annotations.outline
+    ids = [node.heading.line_ids[0] for node in outline]
+    assert [(node.kind, node.number) for node in outline] == [
+        ("part", 1), ("chapter", 1), ("section", 1), ("subsection", 1), ("chapter", 2),
+    ]
+    assert [node.parent_heading_line_id for node in outline] == [None, ids[0], ids[1], ids[2], ids[0]]
+    assert [section.outline_heading_line_ids for section in annotations.sections] == [
+        tuple(ids[:4]), (ids[0], ids[4]),
+    ]
+    assert [node.heading.page_id for node in outline] == [document.pages[0].source.id] * 4 + [
+        document.pages[1].source.id,
+    ]
+    assert to_compact_json_bytes(document, rust=True) == to_compact_json_bytes(document)
+    monkeypatch.setattr(insurance, "_native_outline", None)
+    assert annotate_insurance(document.pages) == annotations
+
+
+def test_outline_restores_rider_paths_and_resets_at_contents():
+    reset, rider, restore, base = (insurance._OUTLINE_RESET, insurance._OUTLINE_RIDER,
+                                   insurance._OUTLINE_RESTORE, insurance._OUTLINE_BASE_POLICY)
+    events = [0, 1, rider, 2, rider, 3, restore, 2, base, rider, 0, restore, reset, 3]
+    expected = [[], [0], [0, 1], [0, 1], [0, 1, 2], [0, 1], [0, 1, 3], [0, 1],
+                [0, 1, 4], [0], [0], [5], [5], [], [6]]
+    assert insurance._python_outline(events) == expected
+    native = insurance._native_outline
+    if native is not None:
+        assert native[1](events) == expected
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_statute_continues_across_pages_and_reenters_policy_at_next_article(tmp_path, monkeypatch, dedicated):
+    path = tmp_path / "statute.pdf"
+    canvas = _pdf(path)
+    left = 40 if dedicated else 70
+    _put(canvas, 740, "제1조(보험계약의 기록)", size=15)
+    _put(canvas, 715, "보험계약을 기록합니다.")
+    if dedicated:
+        _put(canvas, 180, "관련 법규", size=14)
+        _put(canvas, 150, "가상기록 관리 규정", size=14)
+    else:
+        _put(canvas, 150, "【가상기록 관리 규정】", x=left, size=14)
+    _put(canvas, 115, "제7조 인용 규정", x=left)
+    _put(canvas, 95, "인용 규정의 첫 문장입니다.", x=left)
+    canvas.showPage()
+    _put(canvas, 745, "인용 규정이 다음 쪽에도 이어집니다.", x=left)
+    _put(canvas, 700, "제8조(별도 인용 규정)", x=left, size=14)
+    _put(canvas, 675, "다른 인용 문장입니다.", x=left)
+    canvas.showPage()
+    _put(canvas, 745, "제9조(마지막 인용 규정)", x=left, size=14)
+    _put(canvas, 715, "마지막 인용 문장입니다.", x=left)
+    _put(canvas, 650, "제2조(보험계약의 변경)", size=15)
+    _put(canvas, 625, "보험계약을 변경합니다.")
+    canvas.save()
+
+    document = parse_pdf(path, insurance=True)
+    assert _references(document) == [
+        ("article", "제1조(보험계약의 기록)", None, ("보험계약을 기록합니다.",)),
+        ("article", "제2조(보험계약의 변경)", None, ("보험계약을 변경합니다.",)),
+    ]
+    assert "마지막 인용 문장" in document.text
+    monkeypatch.setattr(insurance, "_native_statutes", None)
+    assert annotate_insurance(document.pages) == document.insurance
+
+
+def test_statutes_require_continuity_and_resume_policy_numbering():
+    label, divider = insurance._LAW_LABEL, insurance._LAW_DIVIDER
+    carry = ((0,), 40.0, 40.0, (3, 1), True, (3, 1))
+    following = [
+        (True, (0,), 40.0, 10.0, (3, 2), 0, False, False),  # Consecutive citation.
+        (True, (0,), 40.0, 10.0, (4, 0), 0, False, True),  # Policy resumes even with consecutive numbering.
+        (True, (0,), 40.0, 10.0, None, divider, False, False),
+        (False, (0,), 40.0, 10.0, None, 0, False, False),  # A table cell cannot confirm a divider.
+        (True, (0,), 40.0, 10.0, (5, 0), 0, False, False),
+        (True, (0,), 40.0, 10.0, None, label, False, False),
+        (True, (1,), 40.0, 10.0, (1, 0), 0, False, False),  # Another column cannot confirm a label.
+    ]
+    expected = ([0], [2], None)
+    assert insurance._python_statutes(following, carry) == expected
+    native = insurance._native_statutes
+    if native is not None:
+        assert native[1](following, carry) == expected
+
+
+def test_article_and_appendix_table_evidence_reuses_cells_and_serializes(tmp_path, monkeypatch):
+    path = tmp_path / "insurance-tables.pdf"
+    canvas = _pdf(path)
+
+    def table() -> None:
+        for x in (40, 142, 250):
+            canvas.line(x, 600, x, 660)
+        for y in (600, 630, 660):
+            canvas.line(40, y, 250, y)
+        _put(canvas, 640, "구분", x=50)
+        _put(canvas, 640, "지급률", x=152)
+        _put(canvas, 610, "기록", x=50)
+        _put(canvas, 610, "10%", x=152)
+
+    _put(canvas, 740, "가상기록 특별약관", size=16)
+    table()  # Only a rider owns the first table.
+    canvas.showPage()
+    _put(canvas, 740, "제1조(보험금의 지급)", size=14)
+    table()
+    canvas.showPage()
+    _put(canvas, 740, "【별표 1】 지급률표", size=14)
+    table()
+    canvas.save()
+
+    document = parse_pdf(path, insurance=True)
+    annotations = document.insurance
+    assert annotations is not None
+    _references(document)
+    assert [section.kind for section in annotations.sections] == ["rider", "article", "appendix"]
+    assert len(annotations.tables) == 2
+    for evidence, page, section in zip(annotations.tables, document.pages[1:], annotations.sections[1:]):
+        assert evidence.page_id == page.source.id
+        assert evidence.section_heading_line_id == section.heading.line_ids[0]
+        (source_table,) = page.layout.tables
+        assert evidence.table_id == source_table.id
+        assert [(row.index, row.cell_ids) for row in evidence.rows] == [
+            (row.index, tuple(cell.id for cell in row.cells)) for row in source_table.rows
+        ]
+        assert page.cell_text(evidence.rows[1].cell_ids[1]) == "10%"
+    assert to_compact_json_bytes(document, rust=True) == to_compact_json_bytes(document)
+
+    native = insurance._native_table_owners
+    lines = [("left", "right"), ("left", "outside"), ("left", "missing"), ()]
+    owners = {"left": 0, "right": 0, "outside": 1}
+    expected = [0, None, None, None]
+    assert insurance._python_table_owners(lines, owners) == expected
+    if native is not None:
+        assert native[1](lines, owners) == expected
+    monkeypatch.setattr(insurance, "_native_table_owners", None)
+    monkeypatch.setattr(insurance, "_native_heading_prefixes", None)
+    assert parse_pdf(path, insurance=True).insurance == annotations
+
+
 def test_running_page_numbers_exclude_aligned_sequence_but_keep_body_amounts(tmp_path, monkeypatch):
     path = tmp_path / "counters.pdf"
     canvas = _pdf(path)
@@ -319,7 +544,7 @@ def test_generic_korean_document_has_no_insurance_annotations(tmp_path):
     parsed = parse_pdf(path, insurance=True)
     assert _references(parsed) == []
     assert parsed.pages == parse_pdf(path).pages
-    assert parsed.to_dict()["insurance"] == {"sections": []}
+    assert parsed.to_dict()["insurance"] == {"sections": [], "outline": [], "tables": []}
 
 
 def test_decision_resolved_order_precedes_insurance(tmp_path, monkeypatch, capsysbinary):
