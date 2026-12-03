@@ -12,7 +12,9 @@ use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyModule, PyString, PyTu
 mod compact_json;
 mod glyphs;
 mod gutter;
+mod insurance_headings;
 mod insurance_margins;
+mod insurance_structure;
 mod layout_function;
 mod line_groups;
 mod lines;

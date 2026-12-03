@@ -14,7 +14,10 @@ from types import CodeType, FunctionType, ModuleType
 
 from .api import ParsedDocument, ParsedPage
 from .decision import DecisionRecord
-from .insurance import InsuranceAnnotations, InsuranceSection, InsuranceSpan
+from .insurance import (
+    InsuranceAnnotations, InsuranceOutline, InsuranceSection, InsuranceSpan,
+    InsuranceTable, InsuranceTableRow,
+)
 from .layout_models import (
     PageLayout, ReadingAlternative, ReadingCandidate, Region, Table, TableCell,
     TableRow, TextLine,
@@ -26,7 +29,8 @@ from .models import (
 
 _RECORDS = (
     ParsedDocument, ParsedPage, DecisionRecord, InsuranceAnnotations,
-    InsuranceSection, InsuranceSpan, PageLayout, ReadingAlternative,
+    InsuranceOutline, InsuranceSection, InsuranceSpan, InsuranceTable,
+    InsuranceTableRow, PageLayout, ReadingAlternative,
     ReadingCandidate, Region, Table, TableCell, TableRow, TextLine, BBox,
     ImageEvidence, Page, PathSegment, PatternColor, TextFragment, TextStyle,
     VectorEvidence,
